@@ -5,7 +5,7 @@ spring:
     virtual:
       enabled: true
   datasource:
-    url: jdbc:sqlite:${WILLOW_DB_PATH:/data/willow.db}?journal_mode=WAL&busy_timeout=5000&foreign_keys=ON
+    url: jdbc:sqlite:${WILLOW_DB_PATH:./data/willow.db}?journal_mode=WAL&busy_timeout=5000&foreign_keys=ON
     driver-class-name: org.sqlite.JDBC
     hikari:
       maximum-pool-size: 4 # SQLite allows 1 writer at a time; keep pool small with busy_timeout
