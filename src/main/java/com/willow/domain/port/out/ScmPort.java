@@ -1,0 +1,51 @@
+package com.willow.domain.port.out;
+
+import com.willow.domain.model.DiffFile;
+import com.willow.domain.model.FileChange;
+import com.willow.domain.model.IssueDetails;
+import com.willow.domain.model.MergeRequestDetails;
+
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * Hexagonal outbound port abstracting all Source Control Management (e.g., GitLab) operations.
+ */
+public interface ScmPort {
+
+    IssueDetails getIssue(String projectId, String issueIid);
+
+    void updateIssueLabels(String projectId, String issueIid, List<String> addLabels, List<String> removeLabels);
+
+    void postIssueComment(String projectId, String issueIid, String markdownBody);
+
+    MergeRequestDetails getMergeRequest(String projectId, String mrIid);
+
+    List<DiffFile> getMergeRequestDiffs(String projectId, String mrIid);
+
+    List<String> getMergeRequestCommitMessages(String projectId, String mrIid);
+
+    void updateMergeRequest(String projectId, String mrIid, String newDescription, List<String> addLabels, List<String> removeLabels);
+
+    void postMergeRequestComment(String projectId, String mrIid, String markdownBody);
+
+    void postInlineDiffComment(String projectId, String mrIid, String headSha, String baseSha, String startSha,
+                               String filePath, int newLine, String markdownBody);
+
+    void replyToDiscussion(String projectId, String mrIid, String discussionId, String markdownBody);
+
+    Optional<String> getFileContent(String projectId, String filePath, String ref);
+
+    String getDefaultBranch(String projectId);
+
+    void createBranch(String projectId, String branchName, String sourceRef);
+
+    String commitChanges(String projectId, String branchName, String commitMessage, List<FileChange> changes);
+
+    MergeRequestDetails createMergeRequest(String projectId, String sourceBranch, String targetBranch,
+                                           String title, String description, List<String> labels);
+
+    String getPipelineJobLog(String projectId, String jobId);
+
+    List<String> getFailedJobIdsForPipeline(String projectId, String pipelineId);
+}
