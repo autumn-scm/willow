@@ -1,6 +1,7 @@
 package com.willow.domain.port.out;
 
 import com.willow.domain.model.DiffFile;
+import com.willow.domain.model.DiscussionThread;
 import com.willow.domain.model.FileChange;
 import com.willow.domain.model.IssueDetails;
 import com.willow.domain.model.MergeRequestDetails;
@@ -24,6 +25,8 @@ public interface ScmPort {
     List<DiffFile> getMergeRequestDiffs(String projectId, String mrIid);
 
     List<String> getMergeRequestCommitMessages(String projectId, String mrIid);
+
+    List<DiscussionThread> getMergeRequestDiscussions(String projectId, String mrIid);
 
     void updateMergeRequest(String projectId, String mrIid, String newDescription, List<String> addLabels, List<String> removeLabels);
 

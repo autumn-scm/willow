@@ -1,85 +1,97 @@
 package com.willow;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 
+import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-@Import(TestcontainersConfiguration.class)
 @SpringBootTest
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class WillowApplicationTests {
+
+    @TempDir
+    static Path tempDir;
+
+    @DynamicPropertySource
+    static void sqliteProperties(DynamicPropertyRegistry registry) {
+        Path dbFile = tempDir.resolve("willow-test.db");
+        registry.add("spring.datasource.url",
+                () -> "jdbc:sqlite:" + dbFile.toAbsolutePath() + "?journal_mode=WAL&busy_timeout=5000&foreign_keys=ON");
+    }
 
     @Autowired
     private JdbcClient jdbcClient;
 
     @Test
-    void contextLoadsAndPostgres18FlywaySchemaIsApplied() {
-        Integer majorVersion = jdbcClient
-                .sql("SELECT current_setting('server_version_num')::int / 10000")
+    void contextLoadsAndSqliteFlywaySchemaIsApplied() {
+        String journalMode = jdbcClient
+                .sql("PRAGMA journal_mode")
+                .query(String.class)
+                .single();
+        assertThat(journalMode).isEqualToIgnoringCase("wal");
+
+        Integer foreignKeys = jdbcClient
+                .sql("PRAGMA foreign_keys")
                 .query(Integer.class)
                 .single();
-        assertThat(majorVersion).isGreaterThanOrEqualTo(18);
+        assertThat(foreignKeys).isEqualTo(1);
 
         List<String> tables = jdbcClient
                 .sql("""
-                        SELECT table_name
-                        FROM information_schema.tables
-                        WHERE table_schema = 'public'
-                          AND table_type = 'BASE TABLE'
-                        ORDER BY table_name
+                        SELECT name
+                        FROM sqlite_master
+                        WHERE type = 'table'
+                          AND name NOT LIKE 'sqlite_%'
+                        ORDER BY name
                         """)
                 .query(String.class)
                 .list();
 
         assertThat(tables).contains(
                 "flyway_schema_history",
-                "job_steps",
-                "jobs",
                 "kpi_feedback_events",
-                "rules_cache",
-                "webhook_events"
+                "kpi_logs",
+                "processed_events"
         );
     }
 
     @Test
-    void postgres18NativeUuidV7WorksAsPrimaryKeyDefault() {
-        UUID generated = jdbcClient
-                .sql("SELECT uuidv7()")
-                .query(UUID.class)
-                .single();
-        assertThat(generated).isNotNull();
-        assertThat(generated.version()).isEqualTo(7);
-
-        UUID eventId = jdbcClient
-                .sql("""
-                        INSERT INTO webhook_events (source, external_event_id, event_type, project_id, payload)
-                        VALUES ('GITLAB', 'evt-m1-test-1', 'Issue Hook', '42', '{"test": true}'::jsonb)
-                        RETURNING id
+    void sqliteProcessedEventsAndKpiLogsRoundTrip() {
+        jdbcClient.sql("""
+                        INSERT INTO processed_events (event_key, source, use_case, project_id)
+                        VALUES ('GITLAB:evt-m1-test-1', 'GITLAB', 'TRIAGE', '42')
                         """)
-                .query(UUID.class)
-                .single();
-        assertThat(eventId).isNotNull();
-        assertThat(eventId.version()).isEqualTo(7);
+                .update();
 
-        UUID jobId = jdbcClient
-                .sql("""
-                        INSERT INTO jobs (webhook_event_id, use_case, status, project_id, target_type, target_iid, lock_key)
-                        VALUES (:eventId, 'TRIAGE', 'PENDING', '42', 'ISSUE', '1', 'gitlab:42:issue:1')
-                        RETURNING id
+        String kpiId = UUID.randomUUID().toString();
+        jdbcClient.sql("""
+                        INSERT INTO kpi_logs (id, project_id, use_case, target_type, target_iid, status, model_used, tokens_input, tokens_output, cost_eur, duration_ms, decision_summary)
+                        VALUES (:id, '42', 'TRIAGE', 'ISSUE', '1', 'COMPLETED', 'NONE (deterministic)', 0, 0, 0.0, 12, 'Matched payments keyword rule')
                         """)
-                .param("eventId", eventId)
-                .query(UUID.class)
-                .single();
-        assertThat(jobId).isNotNull();
-        assertThat(jobId.version()).isEqualTo(7);
+                .param("id", kpiId)
+                .update();
 
-        jdbcClient.sql("DELETE FROM jobs WHERE id = :id").param("id", jobId).update();
-        jdbcClient.sql("DELETE FROM webhook_events WHERE id = :id").param("id", eventId).update();
+        String storedEventKey = jdbcClient
+                .sql("SELECT event_key FROM processed_events WHERE project_id = '42'")
+                .query(String.class)
+                .single();
+        assertThat(storedEventKey).isEqualTo("GITLAB:evt-m1-test-1");
+
+        String storedStatus = jdbcClient
+                .sql("SELECT status FROM kpi_logs WHERE id = :id")
+                .param("id", kpiId)
+                .query(String.class)
+                .single();
+        assertThat(storedStatus).isEqualTo("COMPLETED");
     }
 }

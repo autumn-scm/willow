@@ -21,6 +21,12 @@ tmp/
 temp/
 willow-workspaces/
 
+# Embedded SQLite database files
+*.db
+*.db-wal
+*.db-shm
+/data/
+
 # Environment and local secrets
 .env
 .env.*

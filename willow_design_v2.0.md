@@ -1,6 +1,6 @@
 # Willow — Technical Design & Implementation Specification
 
-> **Document Purpose:** This document is the single source of truth for AI coding agents and engineers incrementally implementing **Willow** from scratch in Java. Every module, port, database table, configuration schema, prompt contract, and use-case workflow is specified here so that implementation can proceed deterministically without external dependencies on **Fir** or **Aspen**.
+> **Document Purpose:** This document is the single source of truth for AI coding agents and engineers incrementally implementing **Willow** from scratch in Java. Every module, port, embedded SQLite schema, configuration schema, prompt contract, and use-case workflow is specified here so that implementation can proceed deterministically without external dependencies on **Fir** or **Aspen**, and without requiring an external database server.
 
 ---
 
@@ -8,11 +8,11 @@
 1. [Project Context & Business Requirements](#1-project-context--business-requirements)
 2. [System Architecture & Hexagonal Boundaries](#2-system-architecture--hexagonal-boundaries)
 3. [Technology Stack & Build Configuration](#3-technology-stack--build-configuration)
-4. [Database Schema (PostgreSQL 18)](#4-database-schema-postgresql-18)
+4. [Embedded Storage Schema (SQLite `willow.db`)](#4-embedded-storage-schema-sqlite-willowdb)
 5. [Core Domain Models & Hexagonal Ports](#5-core-domain-models--hexagonal-ports)
 6. [Configuration & Repository Rules Specification (`.autumn/rules.yaml` & `AGENTS.md`)](#6-configuration--repository-rules-specification-autumnrulesyaml--agentsmd)
 7. [Security, Guardrails & Prompt Pipeline](#7-security-guardrails--prompt-pipeline)
-8. [Event Intake & Durable Step Orchestrator](#8-event-intake--durable-step-orchestrator)
+8. [Event Intake, Concurrency Locks & Atomic Execution](#8-event-intake-concurrency-locks--atomic-execution)
 9. [Use-Case Specifications (UC1 – UC6)](#9-use-case-specifications-uc1--uc6)
 10. [Observability, KPIs & Dashboard Specification](#10-observability-kpis--dashboard-specification)
 11. [Incremental Agent Implementation Order](#11-incremental-agent-implementation-order)
@@ -24,16 +24,17 @@
 ### 1.1 Background
 **Willow** is the standalone Java SCM assistant service from the *Autumn SCM* project, built for **Colruyt** to bring AI-assisted software engineering workflows to their **free, self-hosted GitLab** instance (with optional **Jira** integration) without requiring paid GitLab Duo or GitHub Copilot licenses.
 
-### 1.2 Standalone Scope (No Fir, No Aspen)
-While the broader Autumn SCM concept includes Rust-based workspace isolation (*Fir*) and an agent-native merge queue (*Aspen*), **this implementation of Willow operates 100% standalone**:
-* All Git operations (reading diffs/files, creating branches, committing patches, opening MRs, reading CI job logs) are executed directly through the **GitLab REST API** (`ScmPort`).
-* Test verification of Willow-generated patches relies on **GitLab CI pipelines** triggered automatically on `willow/*` branches, paired with Willow's Pipeline Failure Analyzer (UC5).
-* Security scanners (**Semgrep**, **Gitleaks**, **Trivy**) execute inside ephemeral temporary directories within Willow's own container runtime and are immediately cleaned up.
+### 1.2 Standalone & Lightweight Stateless Scope (No Fir, No Aspen, No DB Server)
+While the broader Autumn SCM concept includes Rust-based workspace isolation (*Fir*) and an agent-native merge queue (*Aspen*), **this implementation of Willow operates 100% standalone as a single self-contained container**:
+* **Stateless Atomic Execution:** Instead of persisting heavy JSONB webhook payloads or resuming half-finished multi-step state machines after a crash, each webhook triggers an **atomic run on a Java 25 Virtual Thread**. If a container restarts mid-run, the run simply fails cleanly and can be re-triggered (via `@willow` or webhook retry), avoiding half-posted duplicate comments.
+* **Zero External Database Infrastructure:** Uses a single embedded **SQLite** file (`willow.db`, WAL mode) solely for webhook idempotency (`processed_events`) and durable KPI/cost metrics (`kpi_logs` + `kpi_feedback_events`). Forge state (such as whether Willow already posted an MR summary or security report) is read directly from GitLab using hidden HTML markers (e.g., `<!-- willow-summary -->`).
+* **Direct Forge API Integration:** All Git operations (reading diffs/files, creating branches, committing patches, opening MRs, reading CI job logs) are executed directly through the **GitLab REST API** (`ScmPort`).
+* **CI & Ephemeral Security Scans:** Test verification relies on **GitLab CI pipelines** on `willow/*` branches (paired with UC5). Security scanners (**Semgrep**, **Gitleaks**, **Trivy**) run in ephemeral temp directories inside Willow's container and are immediately deleted.
 
 ### 1.3 Non-Negotiable Engineering Constraints (Colruyt Brief)
 1. **Strict Agnosticism:** Core domain logic must never import GitLab, Jira, or proprietary AI vendor SDKs (no Anthropic SDK, no OpenAI Java SDK). All external integrations sit behind hexagonal ports (`ScmPort`, `TrackerPort`, `ModelPort`).
 2. **Cheapest-First Execution:** Never call an LLM when deterministic Java logic, regex/AST parsing, or `.autumn/rules.yaml` rules can decide. Use small/cheap or local models (Ollama) for classification/summarization, and reserve stronger models only for complex code fixes or high-risk MRs.
-3. **Strict Cost Control (EUR):** Every LLM call must record prompt tokens, completion tokens, latency, and **EUR (`€`)** cost (converting provider USD rates via a configurable exchange rate in `ModelPort`). Each job enforces a hard token and EUR cost ceiling (`maxCostEurPerJob`).
+3. **Strict Cost Control (EUR):** Every LLM call must record prompt tokens, completion tokens, latency, and **EUR (`€`)** cost (converting provider USD rates via a configurable exchange rate in `ModelPort`). Each atomic run enforces a hard token and EUR cost ceiling (`maxCostEurPerJob`).
 4. **Enterprise Security & Privacy:** Secrets (API keys, passwords, tokens) and PII (emails, internal employee IDs, internal IPs) must be redacted *before* leaving Willow's boundary. All external text (issues, MR descriptions, review comments, CI logs) is untrusted and must be isolated against prompt injection.
 5. **Human-in-the-Loop:** Willow **never** merges an MR automatically and **never** trains custom models.
 
@@ -51,28 +52,26 @@ While the broader Autumn SCM concept includes Rust-based workspace isolation (*F
           | Webhooks                  | Webhooks
           v                           v
 +-----------------------------------------------------------------------+
-|                         WILLOW (Spring Boot 4.2)                      |
+|                    WILLOW (Spring Boot 4.2 · Single Container)        |
 |                                                                       |
-|  [Adapter IN: Webhooks] ---> [Event Intake & Deduplicator]            |
+|  [Adapter IN: Webhooks] ---> [Event Deduplicator (SQLite)]            |
 |                                       |                               |
 |                                       v                               |
-|                             [PostgreSQL 18 Queue]                     |
+|                       [Per-Target Lock + Virtual Thread]              |
 |                                       |                               |
 |                                       v                               |
-|  [Adapter IN: Worker] ----> [Durable Step Orchestrator]               |
-|                                  |         |                          |
-|                    +-------------+         +-------------+            |
-|                    v                                     v            |
-|          [Use Cases (UC1-UC6)]                 [Rules Engine]         |
-|           - UC1: Issue Triage                   (.autumn/rules.yaml   |
-|           - UC2: Issue Fixing                    & AGENTS.md)         |
-|           - UC3: MR Review & Summary                                  |
-|           - UC4: Review Comment Fix                                   |
-|           - UC5: Pipeline Failure Fix                                 |
-|           - UC6: Security Check                                       |
-|                    |                                                  |
-|                    v                                                  |
-|       [Prompt Pipeline & Guardrails] (Redaction + XML Sandboxing)     |
+|                        [Atomic Use-Case Runner (UC1-UC6)]             |
+|                         - UC1: Issue Triage     <-- [Rules Engine]    |
+|                         - UC2: Issue Fixing         (.autumn/rules.yaml
+|                         - UC3: MR Review & Summary   & AGENTS.md)     |
+|                         - UC4: Review Comment Fix                     |
+|                         - UC5: Pipeline Failure Fix                   |
+|                         - UC6: Security Check                         |
+|                                  |             |                      |
+|                    +-------------+             +-------------+        |
+|                    v                                         v        |
+|       [Prompt Pipeline & Guardrails]              [KPI Logger (SQLite)]
+|        (Redaction + XML Sandboxing)                 (kpi_logs table)  |
 |                    |                                                  |
 |     +--------------+--------------+-------------------+               |
 |     v                             v                   v               |
@@ -86,23 +85,23 @@ While the broader Autumn SCM concept includes Rust-based workspace isolation (*F
 
 ### 2.2 Package & Dependency Rules
 Enforce strict package boundaries (verify with ArchUnit tests):
-* `com.willow.domain..` — Pure Java 25 + minimal annotations. **Zero** dependencies on `org.springframework.web`, `jakarta.persistence`, HTTP clients, or Jackson YAML.
-* `com.willow.application..` — Use-case orchestration services (`TriageService`, `ReviewService`, `FixerService`, `PipelineFixService`, `SecurityCheckService`). Depends only on `domain`.
-* `com.willow.adapter.in..` — REST controllers (`WebhookController`, `DashboardController`) and background workers (`JobPollingWorker`).
-* `com.willow.adapter.out..` — Concrete implementations of `ScmPort`, `TrackerPort`, `ModelPort`, `SecurityScannerPort`, and JPA/JDBC repositories.
+* `com.willow.domain..` — Pure Java 25 + minimal annotations. **Zero** dependencies on `org.springframework.web`, `jakarta.persistence`, SQLite JDBC, HTTP clients, or Jackson YAML.
+* `com.willow.application..` — Atomic use-case services (`TriageService`, `ReviewService`, `FixerService`, `PipelineFixService`, `SecurityCheckService`) and `RunBudgetTracker`. Depends only on `domain`.
+* `com.willow.adapter.in..` — REST controllers (`WebhookController`, `DashboardController`) and Virtual Thread task dispatcher (`AtomicTaskDispatcher`).
+* `com.willow.adapter.out..` — Concrete implementations of `ScmPort`, `TrackerPort`, `ModelPort`, `SecurityScannerPort`, and lightweight SQLite JDBC repositories.
 
 ---
 
 ## 3. Technology Stack & Build Configuration
 
 * **Java Runtime:** Java 25 (LTS) — Virtual Threads enabled (`spring.threads.virtual.enabled=true`).
-* **Framework:** Spring Boot 4.2.x (Spring Web, Spring Data JDBC or JPA, Spring Validation, Spring Actuator, Thymeleaf + HTMX for lightweight dashboard).
-* **Database:** PostgreSQL 18 (uses native `uuidv7()` for primary keys, `JSONB` for payloads/audit steps, `FOR UPDATE SKIP LOCKED` for durable job queue, optional `pgvector` extension for future duplicate issue detection).
-* **Migrations:** Flyway (`classpath:db/migration`).
+* **Framework:** Spring Boot 4.2.x (Spring Web, Spring JDBC `JdbcClient`, Spring Validation, Spring Actuator, Thymeleaf + HTMX for lightweight dashboard).
+* **Embedded Storage:** **SQLite** (`org.xerial:sqlite-jdbc`) stored on a persistent Docker volume (`/data/willow.db`) with `PRAGMA journal_mode=WAL;` and `PRAGMA busy_timeout=5000;`.
+* **Migrations:** Flyway (`classpath:db/migration`) with SQLite support.
 * **HTTP Client:** Spring `RestClient` backed by JDK `HttpClient` (Virtual Thread friendly).
 * **YAML & Markdown:** `jackson-dataformat-yaml` for `.autumn/rules.yaml`; `commonmark-java` for parsing `AGENTS.md`.
-* **Observability:** Micrometer + `opentelemetry-exporter-otlp`.
-* **Testing:** JUnit 5, AssertJ, WireMock (for GitLab/Jira/LLM HTTP stubs), Testcontainers (`postgres:18-alpine`), ArchUnit.
+* **Observability:** Micrometer + `opentelemetry-exporter-otlp` + SLF4J structured logging (standard container stdout/stderr for raw debug logs).
+* **Testing:** JUnit 5, AssertJ, WireMock (for GitLab/Jira/LLM HTTP stubs), in-memory/temp-file SQLite, ArchUnit.
 
 ### 3.1 `application.yml` Baseline Configuration Structure
 
@@ -114,9 +113,10 @@ spring:
     virtual:
       enabled: true
   datasource:
-    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:willow}
-    username: ${DB_USER:willow}
-    password: ${DB_PASSWORD:willow}
+    url: jdbc:sqlite:${WILLOW_DB_PATH:/data/willow.db}?journal_mode=WAL&busy_timeout=5000&foreign_keys=ON
+    driver-class-name: org.sqlite.JDBC
+    hikari:
+      maximum-pool-size: 4 # SQLite allows 1 writer at a time; keep pool small with busy_timeout
   flyway:
     enabled: true
 
@@ -125,6 +125,7 @@ willow:
     gitlab-webhook-secret: ${GITLAB_WEBHOOK_SECRET}
     jira-webhook-secret: ${JIRA_WEBHOOK_SECRET:}
     temp-workspace-root: ${WILLOW_TEMP_DIR:/tmp/willow-workspaces}
+    bot-username: ${GITLAB_BOT_USERNAME:willow-bot}
   billing:
     currency: EUR
     usd-to-eur-rate: ${USD_TO_EUR_RATE:0.92}
@@ -158,92 +159,59 @@ willow:
 
 ---
 
-## 4. Database Schema (PostgreSQL 18)
+## 4. Embedded Storage Schema (SQLite `willow.db`)
 
-Create migration `V1__init_willow_schema.sql` using PostgreSQL 18's native `uuidv7()` function for monotonic, index-friendly UUID primary keys. All monetary columns store **EUR (`€`)**.
+Create migration `V1__init_willow_sqlite.sql`. Only lightweight, structured relational tables are stored—**no raw webhook blobs, no raw prompts/responses, and no step checkpoint tables**. Raw execution diagnostics go to standard application logs (`stdout`). All monetary columns store **EUR (`€`)**.
 
 ```sql
--- V1__init_willow_schema.sql
+-- V1__init_willow_sqlite.sql
 
-CREATE TABLE webhook_events (
-    id UUID PRIMARY KEY DEFAULT uuidv7(),
-    source VARCHAR(32) NOT NULL,                 -- 'GITLAB' | 'JIRA'
-    external_event_id VARCHAR(255) NOT NULL,     -- X-Gitlab-Event-UUID or hash of payload+timestamp
-    event_type VARCHAR(100) NOT NULL,            -- e.g., 'Issue Hook', 'Merge Request Hook', 'Note Hook', 'Pipeline Hook'
-    project_id VARCHAR(128) NOT NULL,
-    payload JSONB NOT NULL,
-    received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT uq_webhook_source_event UNIQUE (source, external_event_id)
+-- 1. Idempotency guard: blocks duplicate GitLab webhooks and duplicate runs on the same commit/event
+CREATE TABLE processed_events (
+    event_key TEXT PRIMARY KEY,                  -- e.g. 'GITLAB:<event-uuid>' or 'MR_COMMIT:<projectId>:<mrIid>:<headSha>'
+    source TEXT NOT NULL,                        -- 'GITLAB' | 'JIRA'
+    use_case TEXT NOT NULL,                      -- 'TRIAGE' | 'ISSUE_FIX' | 'MR_REVIEW' | 'COMMENT_FIX' | 'PIPELINE_FIX' | 'SECURITY_CHECK'
+    project_id TEXT NOT NULL,
+    processed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
-CREATE TABLE jobs (
-    id UUID PRIMARY KEY DEFAULT uuidv7(),
-    webhook_event_id UUID REFERENCES webhook_events(id),
-    use_case VARCHAR(32) NOT NULL,               -- 'TRIAGE' | 'ISSUE_FIX' | 'MR_REVIEW' | 'COMMENT_FIX' | 'PIPELINE_FIX' | 'SECURITY_CHECK'
-    status VARCHAR(32) NOT NULL,                 -- 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'SKIPPED' | 'BUDGET_EXCEEDED'
-    project_id VARCHAR(128) NOT NULL,
-    target_type VARCHAR(32) NOT NULL,            -- 'ISSUE' | 'MERGE_REQUEST' | 'PIPELINE'
-    target_iid VARCHAR(64) NOT NULL,             -- GitLab IID or Jira Key
-    lock_key VARCHAR(255) NOT NULL,              -- e.g., 'gitlab:123:mr:45' to serialize concurrent jobs on same target
-    current_step VARCHAR(64),
-    context_state JSONB NOT NULL DEFAULT '{}'::jsonb, -- Checkpoint state surviving crashes
-    attempt_count INT NOT NULL DEFAULT 0,
-    max_attempts INT NOT NULL DEFAULT 3,
-    next_run_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    tokens_input INT NOT NULL DEFAULT 0,
-    tokens_output INT NOT NULL DEFAULT 0,
-    estimated_cost_eur NUMERIC(10, 6) NOT NULL DEFAULT 0,
-    budget_cost_eur NUMERIC(10, 6) NOT NULL DEFAULT 0.25,
-    error_message TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+CREATE INDEX idx_processed_events_time ON processed_events (processed_at);
+
+-- 2. KPI & Cost Ledger: powers the Colruyt evaluation dashboard & weekly cost reports
+CREATE TABLE kpi_logs (
+    id TEXT PRIMARY KEY,                         -- Application-generated UUIDv7 string
+    project_id TEXT NOT NULL,
+    use_case TEXT NOT NULL,                      -- 'TRIAGE' | 'ISSUE_FIX' | 'MR_REVIEW' | 'COMMENT_FIX' | 'PIPELINE_FIX' | 'SECURITY_CHECK'
+    target_type TEXT NOT NULL,                   -- 'ISSUE' | 'MERGE_REQUEST' | 'PIPELINE'
+    target_iid TEXT NOT NULL,                    -- GitLab IID or Jira Key
+    status TEXT NOT NULL,                        -- 'COMPLETED' | 'SKIPPED' | 'FAILED' | 'BUDGET_EXCEEDED'
+    model_used TEXT,                             -- Comma-separated models or 'NONE (deterministic)'
+    tokens_input INTEGER NOT NULL DEFAULT 0,
+    tokens_output INTEGER NOT NULL DEFAULT 0,
+    cost_eur REAL NOT NULL DEFAULT 0.0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    decision_summary TEXT,                       -- Concise 1-line summary (e.g. "risk::high (db/migration); 2 inline comments")
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
-CREATE INDEX idx_jobs_poll ON jobs (status, next_run_at) WHERE status IN ('PENDING', 'RUNNING');
-CREATE INDEX idx_jobs_project_created ON jobs (project_id, created_at DESC);
-CREATE INDEX idx_jobs_target ON jobs (project_id, target_type, target_iid);
+CREATE INDEX idx_kpi_logs_project_created ON kpi_logs (project_id, created_at DESC);
+CREATE INDEX idx_kpi_logs_use_case ON kpi_logs (use_case, created_at DESC);
 
-CREATE TABLE job_steps (
-    id UUID PRIMARY KEY DEFAULT uuidv7(),
-    job_id UUID NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
-    step_index INT NOT NULL,
-    step_name VARCHAR(64) NOT NULL,              -- e.g., 'LOAD_RULES', 'DETERMINISTIC_TRIAGE', 'REDACT_PROMPT', 'LLM_CALL', 'POST_COMMENT'
-    status VARCHAR(32) NOT NULL,                 -- 'STARTED' | 'COMPLETED' | 'FAILED' | 'SKIPPED'
-    model_used VARCHAR(128),
-    tokens_input INT NOT NULL DEFAULT 0,
-    tokens_output INT NOT NULL DEFAULT 0,
-    cost_eur NUMERIC(10, 6) NOT NULL DEFAULT 0,
-    duration_ms BIGINT NOT NULL DEFAULT 0,
-    decision_reason TEXT,                        -- Human-readable audit trail ("why this label", "risk=HIGH due to db/migration")
-    redacted_prompt TEXT,                        -- Stored ONLY after Guardrails redaction
-    raw_response TEXT,
-    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX idx_job_steps_job_id ON job_steps (job_id, step_index);
-
-CREATE TABLE rules_cache (
-    project_id VARCHAR(128) PRIMARY KEY,
-    ref_sha VARCHAR(64) NOT NULL,
-    rules_yaml TEXT,
-    agents_md TEXT,
-    parsed_rules JSONB NOT NULL,
-    fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
+-- 3. Quality & Guardrail Feedback Events (overrides, resolved comments, merged MRs, secret redactions)
 CREATE TABLE kpi_feedback_events (
-    id UUID PRIMARY KEY DEFAULT uuidv7(),
-    project_id VARCHAR(128) NOT NULL,
-    job_id UUID REFERENCES jobs(id),
-    metric_type VARCHAR(64) NOT NULL,            -- 'TRIAGE_OVERRIDDEN' | 'COMMENT_RESOLVED' | 'COMMENT_DISMISSED' | 'MR_MERGED' | 'GUARDRAIL_REDACTION'
-    metric_value NUMERIC(10, 2) NOT NULL DEFAULT 1,
-    details JSONB NOT NULL DEFAULT '{}'::jsonb,
-    recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    id TEXT PRIMARY KEY,                         -- Application-generated UUIDv7 string
+    project_id TEXT NOT NULL,
+    target_iid TEXT,
+    metric_type TEXT NOT NULL,                   -- 'TRIAGE_OVERRIDDEN' | 'COMMENT_RESOLVED' | 'COMMENT_DISMISSED' | 'MR_MERGED' | 'GUARDRAIL_REDACTION'
+    metric_value REAL NOT NULL DEFAULT 1.0,
+    detail_tag TEXT,                             -- e.g. 'GITLAB_TOKEN', 'team::payments' (never stores secrets)
+    recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
-CREATE INDEX idx_kpi_project_time ON kpi_feedback_events (project_id, recorded_at DESC);
+CREATE INDEX idx_kpi_feedback_project_time ON kpi_feedback_events (project_id, recorded_at DESC);
 ```
+
+*(Note: A lightweight daily `@Scheduled` cleanup job deletes rows from `processed_events` older than 7 days to keep `willow.db` tiny.)*
 
 ---
 
@@ -252,7 +220,7 @@ CREATE INDEX idx_kpi_project_time ON kpi_feedback_events (project_id, recorded_a
 ### 5.1 Domain Value Objects & Entities (`com.willow.domain.model`)
 
 * `UseCaseType` (enum): `TRIAGE`, `ISSUE_FIX`, `MR_REVIEW`, `COMMENT_FIX`, `PIPELINE_FIX`, `SECURITY_CHECK`
-* `JobStatus` (enum): `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `SKIPPED`, `BUDGET_EXCEEDED`
+* `RunStatus` (enum): `COMPLETED`, `SKIPPED`, `FAILED`, `BUDGET_EXCEEDED`
 * `RiskLevel` (enum): `LOW`, `MEDIUM`, `HIGH`, `CRITICAL`
 * `IssueDetails`: `id`, `iid`, `projectId`, `title`, `description`, `authorUsername`, `labels`, `state`, `webUrl`
 * `MergeRequestDetails`: `id`, `iid`, `projectId`, `title`, `description`, `sourceBranch`, `targetBranch`, `headSha`, `baseSha`, `draft`, `authorUsername`, `labels`, `state`, `webUrl`
@@ -260,6 +228,7 @@ CREATE INDEX idx_kpi_project_time ON kpi_feedback_events (project_id, recorded_a
 * `DiscussionThread`: `discussionId`, `noteId`, `authorUsername`, `body`, `filePath` (nullable), `newLine` (nullable), `resolved`
 * `FileChange`: `filePath`, `action` (`CREATE`, `UPDATE`, `DELETE`), `content`
 * `SecurityFinding`: `scanner` (`SEMGREP`, `GITLEAKS`, `TRIVY`), `ruleId`, `severity`, `filePath`, `startLine`, `endLine`, `message`, `isSecret` (boolean — if `true`, matched text is NEVER stored or sent to LLM).
+* `RunBudgetContext`: Thread-local / ScopedValue accumulator tracking `tokensInput`, `tokensOutput`, `costEur`, `modelsUsed`, and enforcing `maxTokensPerJob` and `maxCostEurPerJob` before every LLM call.
 
 ### 5.2 Outbound Ports (`com.willow.domain.port.out`)
 
@@ -274,6 +243,7 @@ public interface ScmPort {
     MergeRequestDetails getMergeRequest(String projectId, String mrIid);
     List<DiffFile> getMergeRequestDiffs(String projectId, String mrIid);
     List<String> getMergeRequestCommitMessages(String projectId, String mrIid);
+    List<DiscussionThread> getMergeRequestDiscussions(String projectId, String mrIid);
     void updateMergeRequest(String projectId, String mrIid, String newDescription, List<String> addLabels, List<String> removeLabels);
     void postMergeRequestComment(String projectId, String mrIid, String markdownBody);
     void postInlineDiffComment(String projectId, String mrIid, String headSha, String baseSha, String startSha,
@@ -343,7 +313,7 @@ public interface SecurityScannerPort {
 
 ## 6. Configuration & Repository Rules Specification (`.autumn/rules.yaml` & `AGENTS.md`)
 
-Willow reads `.autumn/rules.yaml` and `AGENTS.md` from the target repository's default branch (falling back to safe defaults if absent).
+Willow reads `.autumn/rules.yaml` and `AGENTS.md` from the target repository's default branch via `ScmPort.getFileContent(...)` with a short in-memory TTL cache (e.g., Caffeine / `ConcurrentHashMap` with 5-minute expiry) so no DB table is needed for rules.
 
 ### 6.1 `.autumn/rules.yaml` Schema
 
@@ -437,7 +407,7 @@ Every prompt constructed by `PromptPipeline` **must** pass through `GuardrailsSe
 2. **PII Redaction Rules:**
    * Email addresses (excluding `@colruytgroup.com` system bot addresses if configured, or redact all): `[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}` -> `[REDACTED_EMAIL]`
    * Internal IPv4 addresses (`10.x.x.x`, `172.16-31.x.x`, `192.168.x.x`) -> `[REDACTED_INTERNAL_IP]`
-3. **Metrics Recording:** Every redaction increments `GUARDRAIL_REDACTION` in `kpi_feedback_events` (storing only pattern type and count, **never** the redacted secret itself).
+3. **Metrics Recording:** Every redaction inserts a `GUARDRAIL_REDACTION` row in SQLite `kpi_feedback_events` (storing only pattern tag and count, **never** the redacted secret itself).
 
 ### 7.2 Prompt Injection Defense (`PromptPipeline`)
 * Never concatenate raw issue descriptions, MR titles, diffs, or comment bodies directly into the `systemPrompt`.
@@ -452,91 +422,82 @@ Every prompt constructed by `PromptPipeline` **must** pass through `GuardrailsSe
 
 ---
 
-## 8. Event Intake & Durable Step Orchestrator
+## 8. Event Intake, Concurrency Locks & Atomic Execution
 
-### 8.1 Webhook Mapping (`WebhookController`)
+### 8.1 Webhook Mapping & Idempotency (`WebhookController`)
 * **Endpoint:** `POST /api/webhooks/gitlab`
   * Verify `X-Gitlab-Token` header using constant-time comparison (`MessageDigest.isEqual`). Return `401` on mismatch.
-  * Deduplicate using `X-Gitlab-Event-UUID` header (fallback: SHA-256 of raw request body) against `webhook_events(source, external_event_id)`. If duplicate, return `200 OK` immediately.
-  * Routing rules from GitLab event headers (`X-Gitlab-Event`):
-    1. `Issue Hook` (`action` in `["open", "update"]`, excluding updates triggered by Willow's own bot user):
-       * Enqueue `TRIAGE` job (`lock_key = "gitlab:" + projectId + ":issue:" + issueIid`).
-       * If labels contain `"willow::ready"` and no MR exists yet -> also enqueue `ISSUE_FIX` job.
+  * Ignore events authored by Willow's own bot user (`willow.security.bot-username`) to prevent infinite comment/commit loops.
+  * **Two-Layer Deduplication (SQLite `processed_events`):**
+    1. **Webhook Delivery ID:** Check `GITLAB:<X-Gitlab-Event-UUID>` (fallback: SHA-256 of raw request body). If already present, return `200 OK` immediately.
+    2. **Semantic Action Key:** For commit-driven MR events, also check `MR_REVIEW:<projectId>:<mrIid>:<headSha>` (and `SECURITY_CHECK:<projectId>:<mrIid>:<headSha>`) so simultaneous `Push Hook` + `Merge Request Hook` deliveries never trigger duplicate LLM runs on the same commit.
+  * **Routing Rules (`X-Gitlab-Event`):**
+    1. `Issue Hook` (`action` in `["open", "update"]`):
+       * Dispatch `TRIAGE` (`lockKey = "gitlab:" + projectId + ":issue:" + issueIid`).
+       * If labels contain `"willow::ready"` -> also dispatch `ISSUE_FIX` (`lockKey = "gitlab:" + projectId + ":issue:" + issueIid`).
     2. `Merge Request Hook` (`action` in `["open", "reopen", "update"]` where `oldrev` is present on `update`, i.e., new commits pushed):
-       * Enqueue `MR_REVIEW` job (`lock_key = "gitlab:" + projectId + ":mr:" + mrIid`).
-       * Enqueue `SECURITY_CHECK` job (`lock_key = "gitlab:" + projectId + ":sec:" + mrIid`).
-    3. `Note Hook` (`noteable_type == "MergeRequest"` and `note` contains `@willow` case-insensitively, author != Willow bot):
-       * Enqueue `COMMENT_FIX` job (`lock_key = "gitlab:" + projectId + ":mr:" + mrIid`).
+       * Dispatch `MR_REVIEW` (`lockKey = "gitlab:" + projectId + ":mr:" + mrIid`).
+       * Dispatch `SECURITY_CHECK` (`lockKey = "gitlab:" + projectId + ":sec:" + mrIid`).
+    3. `Note Hook` (`noteable_type == "MergeRequest"` and `note` contains `@willow` case-insensitively):
+       * Dispatch `COMMENT_FIX` (`lockKey = "gitlab:" + projectId + ":mr:" + mrIid`).
     4. `Pipeline Hook` (`object_attributes.status == "failed"` and `merge_request != null`):
-       * Enqueue `PIPELINE_FIX` job (`lock_key = "gitlab:" + projectId + ":mr:" + mrIid`).
+       * Dispatch `PIPELINE_FIX` (`lockKey = "gitlab:" + projectId + ":mr:" + mrIid`).
 
-### 8.2 Durable Worker Loop (`JobPollingWorker`)
-* Runs on a scheduled Virtual Thread executor (polling every `1000ms`, max concurrency configurable e.g. `8` virtual threads).
-* SQL query to claim next runnable job without colliding on the same `lock_key`:
-  ```sql
-  WITH candidate AS (
-      SELECT j.id
-      FROM jobs j
-      WHERE j.status = 'PENDING'
-        AND j.next_run_at <= NOW()
-        AND NOT EXISTS (
-            SELECT 1 FROM jobs active
-            WHERE active.lock_key = j.lock_key
-              AND active.status = 'RUNNING'
-        )
-      ORDER BY j.created_at ASC
-      LIMIT 1
-      FOR UPDATE OF j SKIP LOCKED
-  )
-  UPDATE jobs
-  SET status = 'RUNNING', updated_at = NOW()
-  FROM candidate
-  WHERE jobs.id = candidate.id
-  RETURNING jobs.*;
-  ```
-* **Crash Recovery:** On application startup (`ApplicationReadyEvent`), reset any stale `RUNNING` jobs whose `updated_at < NOW() - INTERVAL '10 minutes'` back to `PENDING` (incrementing `attempt_count`), resuming from `current_step` and `context_state`.
-* **Budget Enforcement:** Before every `ModelPort.complete(...)` call, check `job.estimatedCostEur >= job.budgetCostEur` or `(job.tokensInput + job.tokensOutput) >= maxTokensPerJob`. If exceeded, transition job to `BUDGET_EXCEEDED`, post a polite note if applicable, and halt further LLM calls.
+### 8.2 Per-Target Locking & Atomic Virtual Thread Execution (`AtomicTaskDispatcher`)
+* When a webhook passes deduplication, `WebhookController` submits the task to `AtomicTaskDispatcher` and immediately returns `202 Accepted`.
+* **In-Memory Striped Lock (`ConcurrentHashMap<String, ReentrantLock>`):**
+  * Each Virtual Thread acquires the `ReentrantLock` for `lockKey` (e.g., `gitlab:123:mr:45`) before executing.
+  * Because Virtual Threads unmount cleanly when blocked on `ReentrantLock`, waiting tasks consume negligible OS resources while guaranteeing that concurrent events on the same MR (e.g., `MR_REVIEW` and `@willow` `COMMENT_FIX`) execute sequentially without Git push conflicts.
+* **Atomic Execution & Budget Guard (`RunBudgetContext`):**
+  * Scoped via Java 25 `ScopedValue<RunBudgetContext>` for the duration of the run.
+  * Before every `ModelPort.complete(...)` call, checks `context.costEur() >= budgetCostEur` or `context.totalTokens() >= maxTokensPerJob`. If exceeded, throws `BudgetExceededException`, terminates the run cleanly, and records `BUDGET_EXCEEDED` in `kpi_logs`.
+  * At the end of the `try / catch / finally` block, writes one summary row into SQLite `kpi_logs` (`status`, `tokens_input`, `tokens_output`, `cost_eur`, `duration_ms`, `decision_summary`). If the container crashes mid-flight, nothing is left in a half-baked state; the user can re-trigger via `@willow` or webhook retry.
+
+### 8.3 Stateless Forge Markers (Using GitLab Comments as State)
+Instead of storing review/security state in a local database, Willow embeds invisible HTML markers inside its GitLab comments:
+* `<!-- willow-summary -->` — Appended to the MR description (or summary comment) so subsequent pushes update or skip regenerating the summary cleanly.
+* `<!-- willow-security-report -->` — Used to locate and update Willow's existing security comment on an MR when new commits are pushed, rather than spamming duplicate top-level comments.
 
 ---
 
 ## 9. Use-Case Specifications (UC1 – UC6)
 
 ### UC1: Issue Triage (`TriageService`)
-1. **Step 1 (`LOAD_CONTEXT`):** Fetch `IssueDetails` via `ScmPort` and load `RepoRules` (`.autumn/rules.yaml`).
-2. **Step 2 (`DETERMINISTIC_RULES`):** Evaluate `triage.rules` keyword matchers against issue `title + description`. Record matched rule names in `decision_reason`.
-3. **Step 3 (`AI_CLASSIFICATION` — conditional):** Only invoke `ModelPort` (`triage` route) if:
+1. **Load Context:** Fetch `IssueDetails` via `ScmPort` and load `RepoRules` (`.autumn/rules.yaml`).
+2. **Deterministic Rules First:** Evaluate `triage.rules` keyword matchers against issue `title + description`.
+3. **Conditional AI Classification:** Only invoke `ModelPort` (`triage` route) if:
    * No team label (`team::*`) was matched by deterministic rules, **OR**
    * Acceptance criteria are missing and `auto_draft_acceptance_criteria == true`.
    * Request structured JSON: `{ "teamLabel": "...", "typeLabel": "...", "priorityLabel": "...", "reasoning": "...", "hasAcceptanceCriteria": boolean, "suggestedAcceptanceCriteria": ["..."] }`.
-4. **Step 4 (`APPLY_UPDATES`):** Call `ScmPort.updateIssueLabels(...)`. If `hasAcceptanceCriteria == false` and `suggestedAcceptanceCriteria` is non-empty, post a comment inviting a human to review/copy the drafted criteria and add label `willow::ready` once confirmed.
+4. **Apply Updates & Log KPI:** Call `ScmPort.updateIssueLabels(...)`. If `hasAcceptanceCriteria == false` and `suggestedAcceptanceCriteria` is non-empty, post a comment inviting a human to review/copy the drafted criteria and add label `willow::ready` once confirmed. Record `COMPLETED` in `kpi_logs`.
 
 ### UC2: Issue Fixing (`FixerService.fixIssue`)
-1. **Pre-condition:** Issue has label `willow::ready` and is not closed.
-2. **Step 1 (`GATHER_CONTEXT`):** Fetch issue details, acceptance criteria, `AGENTS.md`, and search/fetch relevant repository files (via `ScmPort.getFileContent` based on file paths/class names mentioned in the issue or acceptance criteria).
-3. **Step 2 (`GENERATE_PATCH`):** Call `ModelPort` (`fixing` route) instructing it to output a JSON payload of `FileChange` objects (`filePath`, `action`, `content`) + `commitMessage` + `mrSummary`.
-4. **Step 3 (`STATIC_AND_GUARDRAIL_CHECK`):**
+1. **Pre-condition:** Issue has label `willow::ready` and is not closed. (Check via GitLab API that no open `willow/issue-<iid>-*` MR already exists to stay idempotent.)
+2. **Gather Context:** Fetch issue details, acceptance criteria, `AGENTS.md`, and relevant repository files (via `ScmPort.getFileContent` based on file paths/class names mentioned in the issue or acceptance criteria).
+3. **Generate Patch:** Call `ModelPort` (`fixing` route) instructing it to output a JSON payload of `FileChange` objects (`filePath`, `action`, `content`) + `commitMessage` + `mrSummary`.
+4. **Static & Guardrail Validation:**
    * Verify none of the changed files touch `excluded_paths`.
    * Verify new code does not violate `conventions.forbidden_imports` (pure Java regex/AST check).
    * Scan generated content with `GuardrailsService` to ensure no secrets were hallucinated/embedded.
-5. **Step 4 (`PUBLISH_MR`):**
+5. **Publish MR:**
    * Create branch `willow/issue-<iid>-<short-timestamp>` from default branch.
    * Commit changes via `ScmPort.commitChanges(...)`.
    * Open MR via `ScmPort.createMergeRequest(...)` with `"Closes #<iid>"` and label `willow::automated`.
    * Remove `willow::ready` and add `willow::in-review` on the issue.
 
 ### UC3: Merge Request Review & Summary (`ReviewService`)
-1. **Step 1 (`PREFLIGHT_AND_RISK`):**
+1. **Preflight & Deterministic Risk Scoring:**
    * Fetch `MergeRequestDetails` and `List<DiffFile>`.
-   * If `mr.draft()` is `true` and `review.skip_draft_mrs == true` -> mark job `SKIPPED`.
+   * If `mr.draft()` is `true` and `review.skip_draft_mrs == true` -> record `SKIPPED` in `kpi_logs` and return.
    * Filter out `review.excluded_paths`.
    * Compute deterministic `RiskLevel` (`LOW`, `MEDIUM`, `HIGH`) from `risk_rules` (matching paths + total changed lines).
    * Apply risk label (`risk::low`, `risk::medium`, `risk::high`) via `ScmPort.updateMergeRequest(...)`.
-2. **Step 2 (`MR_SUMMARY_AND_TRACKER`):**
+2. **MR Summary & Tracker Sync:**
    * Check for Jira key in branch name, MR title, or commits via `TrackerPort.extractWorkItemKey(...)`. If found, fetch acceptance criteria and link the MR in Jira.
-   * If MR description is empty or still contains only the default template, make one cheap LLM call (`summary` route) to generate **What / Why / Risks / Test Evidence** and update the MR description.
-3. **Step 3 (`FIXED_CONVENTIONS_CHECK`):**
+   * If MR description is empty or does not yet contain `<!-- willow-summary -->`, make one cheap LLM call (`summary` route) to generate **What / Why / Risks / Test Evidence**, append `<!-- willow-summary -->`, and update the MR description.
+3. **Fixed Conventions Check:**
    * Scan added lines (`+` lines in `unifiedDiff`) against `conventions.forbidden_imports`. Collect deterministic violation comments (zero LLM cost).
-4. **Step 4 (`AI_CODE_REVIEW`):**
+4. **AI Code Review:**
    * If all changed files match `skip_ai_review_if_only_paths`, skip LLM review.
    * Otherwise, build prompt with `AGENTS.md`, Jira acceptance criteria, and redacted diffs.
    * Request structured JSON array of findings: `[{ "filePath": "...", "newLine": 42, "severity": "WARN|BUG", "confidence": 0.88, "comment": "..." }]`.
@@ -544,51 +505,49 @@ Every prompt constructed by `PromptPipeline` **must** pass through `GuardrailsSe
 
 ### UC4: Fixing Review Comments (`FixerService.fixReviewComment`)
 1. **Trigger:** `@willow` mention in an MR discussion thread.
-2. **Step 1 (`READ_THREAD_AND_FILE`):** Fetch the full discussion thread, target file content on `mr.sourceBranch()`, and `AGENTS.md`.
-3. **Step 2 (`GENERATE_FIX`):** Prompt `ModelPort` (`fixing` route) with the conversation history and current file content to produce updated `FileChange` entries.
-4. **Step 3 (`VALIDATE_AND_COMMIT`):** Run forbidden-import and secret checks, commit directly to `mr.sourceBranch()` via `ScmPort.commitChanges(...)`, and reply in the discussion thread via `ScmPort.replyToDiscussion(...)` with the commit SHA and explanation.
+2. **Read Thread & File:** Fetch the full discussion thread (`ScmPort.getMergeRequestDiscussions`), target file content on `mr.sourceBranch()`, and `AGENTS.md`.
+3. **Generate Fix:** Prompt `ModelPort` (`fixing` route) with the conversation history and current file content to produce updated `FileChange` entries.
+4. **Validate & Commit:** Run forbidden-import and secret checks, commit directly to `mr.sourceBranch()` via `ScmPort.commitChanges(...)`, and reply in the discussion thread via `ScmPort.replyToDiscussion(...)` with the commit SHA and explanation.
 
 ### UC5: Pipeline Failure Fix (`PipelineFixService`)
 1. **Trigger:** GitLab `Pipeline Hook` (`failed`) on an MR.
-2. **Step 1 (`FETCH_AND_PARSE_LOGS`):**
+2. **Fetch & Deterministically Parse Logs:**
    * Fetch failed job IDs via `ScmPort.getFailedJobIdsForPipeline(...)`.
    * Download raw job logs and run `DeterministicLogParser` (pure Java) to extract Maven/Gradle compilation errors, JUnit/AssertJ failure stack traces, and exit codes—reducing multi-MB logs to `< 4,000` characters. **Never send raw logs to an LLM.**
-3. **Step 2 (`ROOT_CAUSE_SUMMARY`):**
+3. **Root-Cause Summary:**
    * Call `ModelPort` (`pipeline-summary` route) to produce a concise root-cause explanation and post it as an MR comment.
-4. **Step 3 (`AUTO_FIX_HANDOFF` — conditional):**
-   * If the MR branch starts with `willow/` (or has label `willow::auto-fix-ci`) and retry count `< max_pipeline_fix_attempts` and failure category is `COMPILATION_ERROR` or `TEST_FAILURE`, enqueue a `COMMENT_FIX` / `ISSUE_FIX` follow-up job passing the extracted failure trace.
+4. **Conditional Auto-Fix Handoff:**
+   * Count existing `PIPELINE_FIX` entries for this `project_id` + `target_iid` in SQLite `kpi_logs`. If the MR branch starts with `willow/` (or has label `willow::auto-fix-ci`) and attempt count `< max_pipeline_fix_attempts` and failure category is `COMPILATION_ERROR` or `TEST_FAILURE`, invoke `FixerService` directly with the extracted failure trace.
 
 ### UC6: Standalone Security Check (`SecurityCheckService`)
 1. **Trigger:** `Merge Request Hook` (`open` / `update`).
-2. **Step 1 (`MATERIALIZE_CHANGED_FILES`):**
+2. **Materialize Changed Files:**
    * Create isolated temp directory `Files.createTempDirectory(tempRoot, "willow-sec-")`.
    * Fetch changed files + dependency manifests (`pom.xml`, `build.gradle`, `build.gradle.kts`, `package.json`, `package-lock.json`) at `mr.headSha()` via `ScmPort.getFileContent(...)` and write them to the temp dir.
-3. **Step 2 (`RUN_OPEN_SOURCE_SCANNERS`):**
+3. **Run Open-Source Scanners:**
    * Execute `gitleaks detect --no-git --source . --report-format json`
    * Execute `semgrep scan --config auto --json .`
    * Execute `trivy fs --format json --scanners vuln,license .`
    * Always delete the temp directory recursively in a `finally` block.
-4. **Step 3 (`EXPLAIN_AND_REPORT`):**
-   * Deduplicate findings against previously reported findings on the same MR.
-   * For each new finding:
+4. **Explain & Report:**
+   * For each finding:
      * **CRITICAL RULE:** If `finding.isSecret() == true`, **never** send the secret snippet to `ModelPort`. Only pass `{ ruleId, filePath, startLine }`.
      * Call `ModelPort` (`security-explain` route) to generate plain-language risk explanation + safe remediation advice.
-   * Post consolidated security findings table + remediation details as an MR comment.
+   * Post consolidated security findings table with `<!-- willow-security-report -->` marker as an MR comment.
 
 ---
 
 ## 10. Observability, KPIs & Dashboard Specification
 
 ### 10.1 Tracked KPIs (Colruyt Evaluation Targets)
-1. **Cost per Job & per Merged Fix (EUR):** Sum of `job_steps.cost_eur` grouped by `use_case`, `project_id`, and ISO week, displayed in **EUR (`€`)**.
-2. **Triage Accuracy:** Ratio of `TRIAGE` jobs where human users did *not* remove Willow's assigned `team::*` or `priority::*` labels within 7 days (tracked via `Issue Hook` label diffing -> `TRIAGE_OVERRIDDEN`).
+1. **Cost per Job & per Merged Fix (EUR):** Sum of `kpi_logs.cost_eur` grouped by `use_case`, `project_id`, and ISO week, displayed in **EUR (`€`)**.
+2. **Triage Accuracy:** Ratio of `TRIAGE` runs where human users did *not* remove Willow's assigned `team::*` or `priority::*` labels within 7 days (tracked via `Issue Hook` label diffing -> `TRIAGE_OVERRIDDEN`).
 3. **Review Usefulness:** Ratio of Willow inline MR comments marked `resolved` vs `dismissed`/deleted (tracked via `Note Hook` / MR state -> `COMMENT_RESOLVED` / `COMMENT_DISMISSED`).
-4. **Fix Rate:** Percentage of `willow/*` MRs that reach `merged` state without human rewrite.
+4. **Fix Rate:** Percentage of `willow/*` MRs that reach `merged` state without human rewrite (`MR_MERGED`).
 5. **Guardrail Effectiveness:** Count of redacted secrets/PII (`GUARDRAIL_REDACTION`) and `0` leaked secrets verified by Gitleaks.
 
 ### 10.2 Dashboard Endpoints (`DashboardController`)
-* `GET /dashboard` — Server-rendered HTML overview (Thymeleaf + HTMX) showing weekly cost in **EUR (`€`)**, token usage, jobs by status, and KPI summary cards.
-* `GET /dashboard/jobs/{jobId}` — Drill-down trace showing every `JobStep`, duration, model used, token counts, cost (`€`), `decision_reason`, and redacted prompt/response inspection.
+* `GET /dashboard` — Server-rendered HTML overview (Thymeleaf + HTMX) querying SQLite `kpi_logs` and `kpi_feedback_events` to show weekly cost in **EUR (`€`)**, token usage, runs by use case/status, and KPI summary cards.
 * `GET /api/metrics/summary?projectId=...&weeks=4` — JSON API for external reporting (all monetary figures in EUR).
 * Micrometer gauges/counters exported via `/actuator/prometheus` and OTLP for Colruyt's Grafana/Kibana.
 
@@ -600,11 +559,11 @@ AI coding agents implementing Willow from scratch must execute the following **8
 
 | Milestone | Scope | Key Files to Create | Verification Criteria |
 | :--- | :--- | :--- | :--- |
-| **M1: Skeleton & DB** | Spring Boot 4.2 + Java 25 setup, Flyway migrations, domain models, outbound port interfaces, ArchUnit boundary test. | `pom.xml`, `V1__init_willow_schema.sql`, `domain/model/*`, `domain/port/out/*`, `ArchitectureTest.java` | `./mvnw test` passes with Testcontainers PostgreSQL 18 and ArchUnit rules green. |
-| **M2: Adapters (GitLab, Jira, LLM)** | `GitLabAdapter` (REST client), `JiraAdapter`, `OpenAiCompatibleModelAdapter`, `OllamaModelAdapter`, `ModelRouter`. | `adapter/out/scm/GitLabAdapter.java`, `adapter/out/tracker/JiraAdapter.java`, `adapter/out/model/*` | WireMock integration tests verify all `ScmPort`, `TrackerPort`, and `ModelPort` HTTP contracts. |
-| **M3: Guardrails, Rules & Prompt Pipeline** | `.autumn/rules.yaml` + `AGENTS.md` loader, `GuardrailsService` (secret/PII redaction), `PromptPipeline` (XML sandboxing). | `domain/service/RulesLoaderService.java`, `GuardrailsService.java`, `PromptPipeline.java` | Unit tests prove secrets/PII are stripped and prompt injection delimiters are enforced. |
-| **M4: Webhook Intake & Orchestrator** | `WebhookController` (signature check, deduplication), `JobPollingWorker` (`SKIP LOCKED`), step checkpointing, budget guard. | `adapter/in/web/WebhookController.java`, `adapter/in/worker/JobPollingWorker.java`, `domain/service/Orchestrator.java` | Integration test simulates duplicate webhooks, crash recovery, and budget cutoff. |
+| **M1: Skeleton & Embedded SQLite** | Spring Boot 4.2 + Java 25 setup, embedded SQLite (`willow.db`) + Flyway migration (`V1__init_willow_sqlite.sql`), domain models, outbound port interfaces, ArchUnit boundary test. | `pom.xml`, `V1__init_willow_sqlite.sql`, `domain/model/*`, `domain/port/out/*`, `ArchitectureTest.java` | `./mvnw test` passes with SQLite temp DB and ArchUnit rules green (zero external DB container needed). |
+| **M2: Adapters (GitLab, Jira, LLM)** | `GitLabAdapter` (REST client), `JiraAdapter`, `OpenAiCompatibleModelAdapter` (with USD->EUR conversion), `OllamaModelAdapter`, `ModelRouter`. | `adapter/out/scm/GitLabAdapter.java`, `adapter/out/tracker/JiraAdapter.java`, `adapter/out/model/*` | WireMock integration tests verify all `ScmPort`, `TrackerPort`, and `ModelPort` HTTP contracts and EUR cost calculation. |
+| **M3: Guardrails, Rules & Prompt Pipeline** | `.autumn/rules.yaml` + `AGENTS.md` loader (with TTL cache), `GuardrailsService` (secret/PII redaction), `PromptPipeline` (XML sandboxing). | `domain/service/RulesLoaderService.java`, `GuardrailsService.java`, `PromptPipeline.java` | Unit tests prove secrets/PII are stripped and prompt injection delimiters are enforced. |
+| **M4: Webhook Intake & Atomic Dispatcher** | `WebhookController` (signature check, two-layer SQLite deduplication), `AtomicTaskDispatcher` (striped `ReentrantLock` + Virtual Threads + `ScopedValue` EUR budget guard + `kpi_logs` writer). | `adapter/in/web/WebhookController.java`, `adapter/in/worker/AtomicTaskDispatcher.java`, `application/RunBudgetContext.java` | Integration test verifies duplicate webhook blocking, sequential locking per MR, and EUR budget cutoff. |
 | **M5: UC1 (Issue Triage)** | `TriageService` (keyword rules first, conditional LLM classification, acceptance criteria drafting). | `application/usecase/TriageService.java` | End-to-end test: deterministic rule skips LLM; ambiguous issue invokes cheap model and comments AC. |
-| **M6: UC3 (MR Review & Summary)** | `ReviewService` (risk score, Jira sync, MR summary, forbidden imports check, inline review comments). | `application/usecase/ReviewService.java`, `domain/service/RiskScorer.java`, `ConventionChecker.java` | End-to-end test verifies draft skip, risk labeling, forbidden import detection, and inline comments. |
+| **M6: UC3 (MR Review & Summary)** | `ReviewService` (risk score, Jira sync, `<!-- willow-summary -->` MR summary, forbidden imports check, inline review comments). | `application/usecase/ReviewService.java`, `domain/service/RiskScorer.java`, `ConventionChecker.java` | End-to-end test verifies draft skip, risk labeling, forbidden import detection, and inline comments. |
 | **M7: UC2, UC4 & UC5 (Fixer & Pipeline)** | `FixerService` (issue fix -> branch + MR; `@willow` thread fix -> commit), `DeterministicLogParser`, `PipelineFixService`. | `application/usecase/FixerService.java`, `PipelineFixService.java`, `domain/service/DeterministicLogParser.java` | End-to-end tests verify branch/MR creation via GitLab API and log trimming before LLM summary. |
-| **M8: UC6 (Security) & Dashboard** | `SecurityCheckService` (Gitleaks/Semgrep/Trivy CLI runners + temp dir cleanup), `DashboardController` + Thymeleaf/HTMX views, Dockerfile. | `application/usecase/SecurityCheckService.java`, `adapter/out/scanner/*`, `adapter/in/web/DashboardController.java`, `Dockerfile` | Tests verify secret values never reach `ModelPort`, temp dirs are deleted, and dashboard renders traces. |
+| **M8: UC6 (Security) & Dashboard** | `SecurityCheckService` (Gitleaks/Semgrep/Trivy CLI runners + temp dir cleanup), `DashboardController` + Thymeleaf/HTMX views, single-container `Dockerfile`. | `application/usecase/SecurityCheckService.java`, `adapter/out/scanner/*`, `adapter/in/web/DashboardController.java`, `Dockerfile` | Tests verify secret values never reach `ModelPort`, temp dirs are deleted, and dashboard renders SQLite KPIs. |

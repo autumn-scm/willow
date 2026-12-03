@@ -47,13 +47,11 @@ class DomainModelTest {
                 UseCaseType.PIPELINE_FIX,
                 UseCaseType.SECURITY_CHECK
         );
-        assertThat(JobStatus.values()).containsExactly(
-                JobStatus.PENDING,
-                JobStatus.RUNNING,
-                JobStatus.COMPLETED,
-                JobStatus.FAILED,
-                JobStatus.SKIPPED,
-                JobStatus.BUDGET_EXCEEDED
+        assertThat(RunStatus.values()).containsExactly(
+                RunStatus.COMPLETED,
+                RunStatus.SKIPPED,
+                RunStatus.FAILED,
+                RunStatus.BUDGET_EXCEEDED
         );
         assertThat(RiskLevel.values()).containsExactly(
                 RiskLevel.LOW,
@@ -71,6 +69,25 @@ class DomainModelTest {
                 SecurityFinding.Scanner.GITLEAKS,
                 SecurityFinding.Scanner.TRIVY
         );
+    }
+
+    @Test
+    void runBudgetContextTracksUsageAndEnforcesCeilings() {
+        RunBudgetContext context = new RunBudgetContext(1000, 0.25);
+
+        ScopedValue.where(RunBudgetContext.CURRENT, context).run(() -> {
+            RunBudgetContext current = RunBudgetContext.CURRENT.get();
+            current.assertWithinBudget();
+            current.recordUsage("qwen2.5-coder:7b", 400, 100, 0.05);
+            assertThat(current.totalTokens()).isEqualTo(500);
+            assertThat(current.costEur()).isEqualTo(0.05);
+            assertThat(current.modelsUsed()).containsExactly("qwen2.5-coder:7b");
+
+            current.recordUsage("strong-coding-model", 300, 200, 0.10);
+            assertThatThrownBy(current::assertWithinBudget)
+                    .isInstanceOf(BudgetExceededException.class)
+                    .hasMessageContaining("Token budget exceeded");
+        });
     }
 
     @Test

@@ -26,6 +26,7 @@ class ArchitectureTest {
                     .resideInAnyPackage(
                             "org.springframework..",
                             "jakarta.persistence..",
+                            "org.sqlite..",
                             "java.net.http..",
                             "com.fasterxml.jackson.dataformat.yaml..",
                             "tools.jackson.dataformat.yaml..",
@@ -45,7 +46,8 @@ class ArchitectureTest {
                     .resideInAnyPackage(
                             "..adapter..",
                             "org.springframework.web..",
-                            "jakarta.persistence.."
+                            "jakarta.persistence..",
+                            "org.sqlite.."
                     )
                     .allowEmptyShould(true);
 

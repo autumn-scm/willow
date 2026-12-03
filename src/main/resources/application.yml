@@ -5,9 +5,10 @@ spring:
     virtual:
       enabled: true
   datasource:
-    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:willow}
-    username: ${DB_USER:willow}
-    password: ${DB_PASSWORD:willow}
+    url: jdbc:sqlite:${WILLOW_DB_PATH:/data/willow.db}?journal_mode=WAL&busy_timeout=5000&foreign_keys=ON
+    driver-class-name: org.sqlite.JDBC
+    hikari:
+      maximum-pool-size: 4 # SQLite allows 1 writer at a time; keep pool small with busy_timeout
   flyway:
     enabled: true
 
@@ -16,6 +17,7 @@ willow:
     gitlab-webhook-secret: ${GITLAB_WEBHOOK_SECRET:}
     jira-webhook-secret: ${JIRA_WEBHOOK_SECRET:}
     temp-workspace-root: ${WILLOW_TEMP_DIR:/tmp/willow-workspaces}
+    bot-username: ${GITLAB_BOT_USERNAME:willow-bot}
   billing:
     currency: EUR
     usd-to-eur-rate: ${USD_TO_EUR_RATE:0.92}
