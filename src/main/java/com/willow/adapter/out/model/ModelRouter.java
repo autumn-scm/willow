@@ -1,25 +1,26 @@
 package com.willow.adapter.out.model;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.willow.domain.model.RunBudgetContext;
 import com.willow.domain.model.UseCaseType;
 import com.willow.domain.port.out.ModelPort;
 import com.willow.domain.port.out.ModelResponse;
 import com.willow.domain.port.out.PromptRequest;
-import org.springframework.beans.factory.annotation.Qualifier;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Primary;
 import org.springframework.stereotype.Component;
 
 import java.util.EnumMap;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 
 @Component
 @Primary
 public class ModelRouter implements ModelPort {
 
-    private final Map<String, ModelPort> providers = new LinkedHashMap<>();
-    private final Map<String, String> routeProviders = new LinkedHashMap<>();
+    private final Map<String, ModelProviderAdapter> providers;
+    private final Map<String, ModelRoutingProperties.Route> routes;
     private final Map<UseCaseType, String> useCaseRoutes = new EnumMap<>(UseCaseType.class);
 
     {
@@ -32,62 +33,78 @@ public class ModelRouter implements ModelPort {
     }
 
     @Autowired
-    public ModelRouter(
-            @Qualifier("openAiCompatibleModelAdapter") OpenAiCompatibleModelAdapter openAiAdapter,
-            @Qualifier("ollamaModelAdapter") OllamaModelAdapter ollamaAdapter,
-            @Value("${willow.models.routing.triage.provider:local-ollama}") String triageProvider,
-            @Value("${willow.models.routing.summary.provider:local-ollama}") String summaryProvider,
-            @Value("${willow.models.routing.pipeline-summary.provider:local-ollama}") String pipelineProvider,
-            @Value("${willow.models.routing.security-explain.provider:local-ollama}") String securityProvider,
-            @Value("${willow.models.routing.review-standard.provider:corporate-gateway}") String reviewProvider,
-            @Value("${willow.models.routing.fixing.provider:corporate-gateway}") String fixingProvider) {
-        providers.put("local-ollama", ollamaAdapter);
-        providers.put("ollama", ollamaAdapter);
-        providers.put("corporate-gateway", openAiAdapter);
-        providers.put("openai-compatible", openAiAdapter);
-        routeProviders.put("triage", triageProvider);
-        routeProviders.put("summary", summaryProvider);
-        routeProviders.put("pipeline-summary", pipelineProvider);
-        routeProviders.put("security-explain", securityProvider);
-        routeProviders.put("review-standard", reviewProvider);
-        routeProviders.put("fixing", fixingProvider);
+    public ModelRouter(ModelRoutingProperties properties, ObjectMapper objectMapper) {
+        this(properties, createProviders(properties, objectMapper));
     }
 
-    public ModelRouter(Map<String, ModelPort> providers) {
-        this.providers.putAll(providers);
-    }
-
-    public ModelRouter() {
-    }
-
-    public void registerProvider(String name, ModelPort provider) {
-        providers.put(name, provider);
-    }
-
-    public void registerRoute(String routeName, String providerName) {
-        routeProviders.put(routeName, providerName);
-    }
-
-    public String routeProviderName(String routeName) {
-        return routeProviders.get(routeName);
+    ModelRouter(ModelRoutingProperties properties, Map<String, ModelProviderAdapter> providers) {
+        this.routes = properties.routing();
+        this.providers = Map.copyOf(providers);
+        for (Map.Entry<String, ModelRoutingProperties.Route> entry : routes.entrySet()) {
+            if (!this.providers.containsKey(entry.getValue().provider())) {
+                throw new IllegalArgumentException("Unknown model provider '"
+                        + entry.getValue().provider() + "' for route " + entry.getKey());
+            }
+        }
     }
 
     public ModelResponse route(String routeName, PromptRequest request) {
-        String providerName = routeProviders.get(routeName);
-        if (providerName == null) {
+        ModelRoutingProperties.Route route = routes.get(routeName);
+        if (route == null) {
             throw new IllegalStateException("No model route configured for " + routeName);
         }
-        ModelPort provider = providers.get(providerName);
+        ModelProviderAdapter provider = providers.get(route.provider());
         if (provider == null) {
-            throw new IllegalStateException("No model provider named '" + providerName
+            throw new IllegalStateException("No model provider named '" + route.provider()
                     + "' configured for route " + routeName);
         }
-        return provider.complete(request);
+
+        if (RunBudgetContext.CURRENT.isBound()) {
+            RunBudgetContext.CURRENT.get().assertWithinBudget();
+        }
+        ProviderModelResponse response = provider.complete(request, route.model());
+        double costEur = (response.inputTokens() / 1000.0 * route.costEurPer1kIn())
+                + (response.outputTokens() / 1000.0 * route.costEurPer1kOut());
+        if (!Double.isFinite(costEur)) {
+            throw new IllegalStateException("Model route produced a non-finite EUR cost: " + routeName);
+        }
+        if (RunBudgetContext.CURRENT.isBound()) {
+            RunBudgetContext.CURRENT.get().recordUsage(
+                    route.model(), response.inputTokens(), response.outputTokens(), costEur);
+        }
+        return new ModelResponse(
+                response.content(),
+                route.provider(),
+                route.model(),
+                response.inputTokens(),
+                response.outputTokens(),
+                costEur,
+                response.latencyMs());
     }
 
     @Override
     public ModelResponse complete(PromptRequest request) {
-        String routeName = useCaseRoutes.getOrDefault(request.useCase(), "triage");
+        String routeName = useCaseRoutes.get(request.useCase());
+        if (routeName == null) {
+            throw new IllegalStateException("No model route mapped for use case " + request.useCase());
+        }
         return route(routeName, request);
+    }
+
+    private static Map<String, ModelProviderAdapter> createProviders(
+            ModelRoutingProperties properties,
+            ObjectMapper objectMapper) {
+        Map<String, ModelProviderAdapter> adapters = new LinkedHashMap<>();
+        properties.providers().forEach((name, provider) -> {
+            ModelProviderAdapter adapter = switch (provider.type().toLowerCase(Locale.ROOT)) {
+                case "openai-compatible" -> new OpenAiCompatibleModelAdapter(
+                        provider.baseUrl(), provider.apiKey(), objectMapper);
+                case "ollama" -> new OllamaModelAdapter(provider.baseUrl(), objectMapper);
+                default -> throw new IllegalArgumentException(
+                        "Unsupported model provider type '" + provider.type() + "' for " + name);
+            };
+            adapters.put(name, adapter);
+        });
+        return adapters;
     }
 }

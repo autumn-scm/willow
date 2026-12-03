@@ -14,4 +14,4 @@ GitLab requests use `GITLAB_BASE_URL` (defaults to `https://gitlab.com/api/v4`) 
 
 The model routes and token prices are configured in `src/main/resources/application.yml`.
 `LLM_GATEWAY_URL` and `LLM_GATEWAY_API_KEY` configure the OpenAI-compatible provider;
-`OLLAMA_BASE_URL` configures Ollama; `USD_TO_EUR_RATE` converts configured USD prices to EUR.
+`OLLAMA_BASE_URL` configures Ollama. Each route's token prices are configured directly in EUR.

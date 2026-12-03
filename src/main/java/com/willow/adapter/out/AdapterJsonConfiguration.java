@@ -1,10 +1,13 @@
 package com.willow.adapter.out;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.willow.adapter.out.model.ModelRoutingProperties;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 @Configuration
+@EnableConfigurationProperties(ModelRoutingProperties.class)
 class AdapterJsonConfiguration {
 
     @Bean

@@ -29,7 +29,6 @@ willow:
     acceptance-criteria-field: ${JIRA_ACCEPTANCE_CRITERIA_FIELD:customfield_10000}
   billing:
     currency: EUR
-    usd-to-eur-rate: ${USD_TO_EUR_RATE:0.92}
   budgets:
     default-max-tokens-per-job: 32000
     default-max-cost-eur-per-job: 0.25
@@ -45,13 +44,12 @@ willow:
         base-url: ${LLM_GATEWAY_URL:https://llm-gateway.internal/v1}
         api-key: ${LLM_GATEWAY_API_KEY:}
     routing:
-      # Provider token rates are configured in USD (industry standard) and converted to EUR at runtime via usd-to-eur-rate
-      triage: { provider: local-ollama, model: "qwen2.5-coder:7b", costUsdPer1kIn: 0.0, costUsdPer1kOut: 0.0 }
-      summary: { provider: local-ollama, model: "qwen2.5-coder:7b", costUsdPer1kIn: 0.0, costUsdPer1kOut: 0.0 }
-      pipeline-summary: { provider: local-ollama, model: "qwen2.5-coder:7b", costUsdPer1kIn: 0.0, costUsdPer1kOut: 0.0 }
-      security-explain: { provider: local-ollama, model: "qwen2.5-coder:7b", costUsdPer1kIn: 0.0, costUsdPer1kOut: 0.0 }
-      review-standard: { provider: corporate-gateway, model: "default-coding-model", costUsdPer1kIn: 0.001, costUsdPer1kOut: 0.003 }
-      fixing: { provider: corporate-gateway, model: "strong-coding-model", costUsdPer1kIn: 0.003, costUsdPer1kOut: 0.015 }
+      triage: { provider: local-ollama, model: "qwen2.5-coder:7b", costEurPer1kIn: 0.0, costEurPer1kOut: 0.0 }
+      summary: { provider: local-ollama, model: "qwen2.5-coder:7b", costEurPer1kIn: 0.0, costEurPer1kOut: 0.0 }
+      pipeline-summary: { provider: local-ollama, model: "qwen2.5-coder:7b", costEurPer1kIn: 0.0, costEurPer1kOut: 0.0 }
+      security-explain: { provider: local-ollama, model: "qwen2.5-coder:7b", costEurPer1kIn: 0.0, costEurPer1kOut: 0.0 }
+      review-standard: { provider: corporate-gateway, model: "default-coding-model", costEurPer1kIn: 0.0009, costEurPer1kOut: 0.0028 }
+      fixing: { provider: corporate-gateway, model: "strong-coding-model", costEurPer1kIn: 0.0028, costEurPer1kOut: 0.0138 }
   scanners:
     semgrep-bin: ${SEMGREP_BIN:semgrep}
     gitleaks-bin: ${GITLEAKS_BIN:gitleaks}

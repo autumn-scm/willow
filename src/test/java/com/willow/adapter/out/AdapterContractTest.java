@@ -2,8 +2,7 @@ package com.willow.adapter.out;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.willow.adapter.out.model.ModelRouter;
-import com.willow.adapter.out.model.OllamaModelAdapter;
-import com.willow.adapter.out.model.OpenAiCompatibleModelAdapter;
+import com.willow.adapter.out.model.ModelRoutingProperties;
 import com.willow.adapter.out.scm.GitLabAdapter;
 import com.willow.adapter.out.tracker.JiraAdapter;
 import com.willow.domain.model.FileChange;
@@ -138,24 +137,17 @@ class AdapterContractTest {
 
     @Test
     void modelAdaptersAccountForCostAndRouteCallsByConfiguredProvider() {
-        OpenAiCompatibleModelAdapter openAi = new OpenAiCompatibleModelAdapter(
-                RestClient.builder().baseUrl(baseUrl + "/v1").build(),
-                objectMapper, "coding-model", 0.001, 0.003, 0.92);
-        OllamaModelAdapter ollama = new OllamaModelAdapter(
-                RestClient.builder().baseUrl(baseUrl + "/ollama").build(), objectMapper, "local-model");
-        ModelRouter router = new ModelRouter(Map.of(
-                "openai", openAi,
-                "ollama", ollama));
-        router.registerRoute("review-standard", "openai");
-        router.registerRoute("triage", "ollama");
+        ModelRouter router = new ModelRouter(modelProperties(baseUrl + "/v1"), objectMapper);
 
         var review = new PromptRequest(UseCaseType.MR_REVIEW, "system", "review", true, 200, 0.1);
         var triage = new PromptRequest(UseCaseType.TRIAGE, "system", "triage", true, 80, 0.0);
+        var fixing = new PromptRequest(UseCaseType.ISSUE_FIX, "system", "fix", true, 200, 0.1);
         var budget = new RunBudgetContext(10_000, 1.0);
-        ModelResponse[] responses = new ModelResponse[2];
+        ModelResponse[] responses = new ModelResponse[3];
         ScopedValue.where(RunBudgetContext.CURRENT, budget).run(() -> {
             responses[0] = router.complete(review);
             responses[1] = router.complete(triage);
+            responses[2] = router.complete(fixing);
         });
 
         assertThat(responses[0].content()).isEqualTo("{\"ok\":true}");
@@ -163,16 +155,21 @@ class AdapterContractTest {
                 org.assertj.core.data.Offset.offset(1e-10));
         assertThat(responses[0].inputTokens()).isEqualTo(2_000);
         assertThat(responses[0].outputTokens()).isEqualTo(1_000);
-        assertThat(responses[0].providerName()).isEqualTo("openai-compatible");
+        assertThat(responses[0].providerName()).isEqualTo("corporate-gateway");
         assertThat(responses[1].estimatedCostEur()).isZero();
-        assertThat(responses[1].providerName()).isEqualTo("ollama");
-        assertThat(budget.tokensInput()).isEqualTo(2_100);
-        assertThat(budget.tokensOutput()).isEqualTo(1_050);
-        assertThat(budget.costEur()).isCloseTo(0.0046, org.assertj.core.data.Offset.offset(1e-10));
+        assertThat(responses[1].providerName()).isEqualTo("local-ollama");
+        assertThat(responses[2].modelName()).isEqualTo("strong-coding-model");
+        assertThat(responses[2].estimatedCostEur()).isCloseTo(0.0194,
+                org.assertj.core.data.Offset.offset(1e-10));
+        assertThat(budget.tokensInput()).isEqualTo(4_100);
+        assertThat(budget.tokensOutput()).isEqualTo(2_050);
+        assertThat(budget.costEur()).isCloseTo(0.024, org.assertj.core.data.Offset.offset(1e-10));
         assertThat(request("POST", "/v1/chat/completions").body())
                 .contains("\"response_format\":{\"type\":\"json_object\"}", "\"max_tokens\":200");
         assertThat(request("POST", "/ollama/api/chat").body())
                 .contains("\"format\":\"json\"", "\"num_predict\":80");
+        assertThat(requests).anySatisfy(captured ->
+                assertThat(captured.body()).contains("\"model\":\"strong-coding-model\""));
 
         assertThatThrownBy(() -> router.route("unconfigured", review))
                 .isInstanceOf(IllegalStateException.class)
@@ -181,14 +178,12 @@ class AdapterContractTest {
 
     @Test
     void modelAdaptersRejectCallsWhenExistingRunBudgetIsExhausted() {
-        OpenAiCompatibleModelAdapter adapter = new OpenAiCompatibleModelAdapter(
-                RestClient.builder().baseUrl(baseUrl + "/v1").build(),
-                objectMapper, "coding-model", 0.001, 0.003, 0.92);
+        ModelRouter router = new ModelRouter(modelProperties(baseUrl + "/v1"), objectMapper);
         RunBudgetContext budget = new RunBudgetContext(1, 1.0);
         budget.recordUsage("prior", 1, 0, 0.0);
 
         assertThatThrownBy(() -> ScopedValue.where(RunBudgetContext.CURRENT, budget)
-                .call(() -> adapter.complete(new PromptRequest(
+                .call(() -> router.complete(new PromptRequest(
                         UseCaseType.MR_REVIEW, "system", "prompt", false, 10, 0.0))))
                 .isInstanceOf(com.willow.domain.model.BudgetExceededException.class);
         assertThat(requests).isEmpty();
@@ -196,13 +191,27 @@ class AdapterContractTest {
 
     @Test
     void openAiCompatibleAdapterRejectsResponsesWithoutUsageMetrics() {
-        OpenAiCompatibleModelAdapter adapter = new OpenAiCompatibleModelAdapter(
-                baseUrl + "/v1-no-usage", "", "coding-model", 0.001, 0.003, 0.92);
+        ModelRouter router = new ModelRouter(modelProperties(baseUrl + "/v1-no-usage"), objectMapper);
 
-        assertThatThrownBy(() -> adapter.complete(new PromptRequest(
+        assertThatThrownBy(() -> router.complete(new PromptRequest(
                 UseCaseType.MR_REVIEW, "system", "prompt", false, 10, 0.0)))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Invalid OpenAI-compatible model response");
+    }
+
+    private ModelRoutingProperties modelProperties(String openAiBaseUrl) {
+        return new ModelRoutingProperties(
+                Map.of(
+                        "corporate-gateway", new ModelRoutingProperties.Provider(
+                                "openai-compatible", openAiBaseUrl, ""),
+                        "local-ollama", new ModelRoutingProperties.Provider(
+                                "ollama", baseUrl + "/ollama", "none")),
+                Map.of(
+                        "triage", new ModelRoutingProperties.Route("local-ollama", "local-model", 0, 0),
+                        "review-standard", new ModelRoutingProperties.Route(
+                                "corporate-gateway", "coding-model", 0.0009, 0.0028),
+                        "fixing", new ModelRoutingProperties.Route(
+                                "corporate-gateway", "strong-coding-model", 0.0028, 0.0138)));
     }
 
     private CapturedRequest request(String method, String path) {
