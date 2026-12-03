@@ -1,0 +1,375 @@
+package com.willow.adapter.out.scm;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.willow.domain.model.DiffFile;
+import com.willow.domain.model.DiscussionThread;
+import com.willow.domain.model.FileChange;
+import com.willow.domain.model.IssueDetails;
+import com.willow.domain.model.MergeRequestDetails;
+import com.willow.domain.port.out.ScmPort;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.MediaType;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestClient;
+
+import java.net.URI;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Optional;
+
+@Component
+public class GitLabAdapter implements ScmPort {
+
+    private final RestClient restClient;
+    private final ObjectMapper objectMapper;
+    private final String baseUrl;
+
+    @Autowired
+    public GitLabAdapter(
+            @Value("${willow.gitlab.base-url:${GITLAB_BASE_URL:https://gitlab.com/api/v4}}") String baseUrl,
+            @Value("${willow.gitlab.private-token:${GITLAB_PRIVATE_TOKEN:}}") String privateToken,
+            ObjectMapper objectMapper) {
+        this(createClient(baseUrl, privateToken), objectMapper, baseUrl);
+    }
+
+    public GitLabAdapter(RestClient restClient, ObjectMapper objectMapper, String baseUrl) {
+        this.restClient = restClient;
+        this.objectMapper = objectMapper;
+        this.baseUrl = stripTrailingSlash(baseUrl);
+    }
+
+    public GitLabAdapter(String baseUrl, String privateToken) {
+        this(createClient(baseUrl, privateToken), new ObjectMapper(), baseUrl);
+    }
+
+    public GitLabAdapter(RestClient restClient, String baseUrl) {
+        this(restClient, new ObjectMapper(), baseUrl);
+    }
+
+    private static RestClient createClient(String baseUrl, String privateToken) {
+        String normalizedBaseUrl = stripTrailingSlash(baseUrl);
+        return RestClient.builder()
+                .baseUrl(normalizedBaseUrl)
+                .defaultHeader("PRIVATE-TOKEN", privateToken == null ? "" : privateToken)
+                .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
+                .build();
+    }
+
+    private static String stripTrailingSlash(String value) {
+        if (value == null || value.isBlank()) {
+            return "https://gitlab.com/api/v4";
+        }
+        while (value.endsWith("/")) {
+            value = value.substring(0, value.length() - 1);
+        }
+        return value;
+    }
+
+    private String encodeProject(String projectId) {
+        return encodePathSegment(projectId);
+    }
+
+    private String encodePathSegment(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private URI endpoint(String path) {
+        return URI.create(baseUrl + path);
+    }
+
+    private JsonNode getJson(String uri) {
+        String body = restClient.get()
+                .uri(endpoint(uri))
+                .retrieve()
+                .body(String.class);
+        try {
+            return objectMapper.readTree(body == null ? "null" : body);
+        } catch (Exception e) {
+            throw new IllegalStateException("Invalid GitLab JSON response", e);
+        }
+    }
+
+    private JsonNode sendJson(org.springframework.web.client.RestClient.RequestBodySpec spec, Object body) {
+        String response = spec.contentType(MediaType.APPLICATION_JSON)
+                .body(body)
+                .retrieve()
+                .body(String.class);
+        try {
+            return objectMapper.readTree(response == null ? "{}" : response);
+        } catch (Exception e) {
+            throw new IllegalStateException("Invalid GitLab JSON response", e);
+        }
+    }
+
+    @Override
+    public IssueDetails getIssue(String projectId, String issueIid) {
+        JsonNode n = getJson("/projects/" + encodeProject(projectId) + "/issues/" + issueIid);
+        return new IssueDetails(
+                text(n, "id"),
+                text(n, "iid"),
+                projectId,
+                text(n, "title"),
+                text(n, "description"),
+                n.path("author").path("username").asText(null),
+                stringList(n.path("labels")),
+                text(n, "state"),
+                text(n, "web_url"));
+    }
+
+    @Override
+    public void updateIssueLabels(String projectId, String issueIid, List<String> addLabels, List<String> removeLabels) {
+        java.util.Map<String, String> body = new java.util.LinkedHashMap<>();
+        if (addLabels != null && !addLabels.isEmpty()) body.put("add_labels", String.join(",", addLabels));
+        if (removeLabels != null && !removeLabels.isEmpty()) body.put("remove_labels", String.join(",", removeLabels));
+        sendJson(restClient.put()
+                        .uri(endpoint("/projects/" + encodeProject(projectId) + "/issues/" + issueIid)), body);
+    }
+
+    @Override
+    public void postIssueComment(String projectId, String issueIid, String markdownBody) {
+        sendJson(restClient.post()
+                        .uri(endpoint("/projects/" + encodeProject(projectId) + "/issues/" + issueIid + "/notes")),
+                java.util.Map.of("body", markdownBody));
+    }
+
+    @Override
+    public MergeRequestDetails getMergeRequest(String projectId, String mrIid) {
+        JsonNode n = getJson("/projects/" + encodeProject(projectId) + "/merge_requests/" + mrIid);
+        JsonNode refs = n.path("diff_refs");
+        return new MergeRequestDetails(
+                text(n, "id"),
+                text(n, "iid"),
+                projectId,
+                text(n, "title"),
+                text(n, "description"),
+                text(n, "source_branch"),
+                text(n, "target_branch"),
+                text(refs, "head_sha"),
+                text(refs, "base_sha"),
+                n.path("draft").asBoolean(n.path("work_in_progress").asBoolean(false)),
+                n.path("author").path("username").asText(null),
+                stringList(n.path("labels")),
+                text(n, "state"),
+                text(n, "web_url"));
+    }
+
+    @Override
+    public List<DiffFile> getMergeRequestDiffs(String projectId, String mrIid) {
+        JsonNode array = getJson("/projects/" + encodeProject(projectId)
+                + "/merge_requests/" + mrIid + "/diffs");
+        List<DiffFile> result = new ArrayList<>();
+        if (array.isArray()) {
+            for (JsonNode n : array) {
+                String rawDiff = text(n, "diff");
+                String unifiedDiff = rawDiff == null ? "" : rawDiff;
+                result.add(new DiffFile(
+                        text(n, "old_path"),
+                        text(n, "new_path"),
+                        n.path("new_file").asBoolean(false),
+                        n.path("deleted_file").asBoolean(false),
+                        n.path("renamed_file").asBoolean(false),
+                        unifiedDiff,
+                        unifiedDiff.lines().mapToInt(line -> line.startsWith("+") && !line.startsWith("+++") ? 1 : 0).sum(),
+                        unifiedDiff.lines().mapToInt(line -> line.startsWith("-") && !line.startsWith("---") ? 1 : 0).sum()));
+            }
+        }
+        return result;
+    }
+
+    @Override
+    public List<String> getMergeRequestCommitMessages(String projectId, String mrIid) {
+        JsonNode array = getJson("/projects/" + encodeProject(projectId)
+                + "/merge_requests/" + mrIid + "/commits");
+        List<String> messages = new ArrayList<>();
+        if (array.isArray()) {
+            for (JsonNode n : array) {
+                messages.add(text(n, "message"));
+            }
+        }
+        return messages;
+    }
+
+    @Override
+    public List<DiscussionThread> getMergeRequestDiscussions(String projectId, String mrIid) {
+        JsonNode array = getJson("/projects/" + encodeProject(projectId)
+                + "/merge_requests/" + mrIid + "/discussions");
+        List<DiscussionThread> result = new ArrayList<>();
+        if (array.isArray()) {
+            for (JsonNode discussion : array) {
+                String discussionId = text(discussion, "id");
+                JsonNode notes = discussion.path("notes");
+                if (notes.isArray()) {
+                    for (JsonNode note : notes) {
+                        JsonNode position = note.path("position");
+                        Integer newLine = position.has("new_line") && !position.get("new_line").isNull()
+                                ? position.path("new_line").asInt() : null;
+                        result.add(new DiscussionThread(
+                                discussionId,
+                                text(note, "id"),
+                                note.path("author").path("username").asText(null),
+                                text(note, "body"),
+                                position.path("new_path").isMissingNode() ? null : text(position, "new_path"),
+                                newLine,
+                                note.path("resolved").asBoolean(false)));
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    @Override
+    public void updateMergeRequest(String projectId, String mrIid, String newDescription,
+                                   List<String> addLabels, List<String> removeLabels) {
+        java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();
+        if (newDescription != null) body.put("description", newDescription);
+        if (addLabels != null && !addLabels.isEmpty()) body.put("add_labels", String.join(",", addLabels));
+        if (removeLabels != null && !removeLabels.isEmpty()) body.put("remove_labels", String.join(",", removeLabels));
+        sendJson(restClient.put()
+                        .uri(endpoint("/projects/" + encodeProject(projectId) + "/merge_requests/" + mrIid)),
+                body);
+    }
+
+    @Override
+    public void postMergeRequestComment(String projectId, String mrIid, String markdownBody) {
+        sendJson(restClient.post()
+                        .uri(endpoint("/projects/" + encodeProject(projectId) + "/merge_requests/" + mrIid + "/notes")),
+                java.util.Map.of("body", markdownBody));
+    }
+
+    @Override
+    public void postInlineDiffComment(String projectId, String mrIid, String headSha, String baseSha,
+                                      String startSha, String filePath, int newLine, String markdownBody) {
+        java.util.Map<String, Object> position = new java.util.LinkedHashMap<>();
+        position.put("base_sha", baseSha);
+        position.put("start_sha", startSha);
+        position.put("head_sha", headSha);
+        position.put("position_type", "text");
+        position.put("new_path", filePath);
+        position.put("old_path", filePath);
+        position.put("new_line", newLine);
+
+        sendJson(restClient.post()
+                        .uri(endpoint("/projects/" + encodeProject(projectId) + "/merge_requests/" + mrIid + "/discussions")),
+                java.util.Map.of("body", markdownBody, "position", position));
+    }
+
+    @Override
+    public void replyToDiscussion(String projectId, String mrIid, String discussionId, String markdownBody) {
+        sendJson(restClient.post()
+                        .uri(endpoint("/projects/" + encodeProject(projectId) + "/merge_requests/" + mrIid
+                                + "/discussions/" + encodePathSegment(discussionId) + "/notes")),
+                java.util.Map.of("body", markdownBody));
+    }
+
+    @Override
+    public Optional<String> getFileContent(String projectId, String filePath, String ref) {
+        String uri = "/projects/" + encodeProject(projectId) + "/repository/files/"
+                + URLEncoder.encode(filePath, StandardCharsets.UTF_8).replace("+", "%20")
+                + "?ref=" + URLEncoder.encode(ref, StandardCharsets.UTF_8).replace("+", "%20");
+        try {
+            JsonNode n = getJson(uri);
+            if (n.isMissingNode() || n.isNull()) return Optional.empty();
+            if ("base64".equalsIgnoreCase(text(n, "encoding"))) {
+                return Optional.of(new String(Base64.getDecoder().decode(text(n, "content").replace("\n", "")),
+                        StandardCharsets.UTF_8));
+            }
+            return n.has("content") ? Optional.of(text(n, "content")) : Optional.empty();
+        } catch (HttpClientErrorException.NotFound e) {
+            return Optional.empty();
+        }
+    }
+
+    @Override
+    public String getDefaultBranch(String projectId) {
+        JsonNode n = getJson("/projects/" + encodeProject(projectId));
+        return text(n, "default_branch");
+    }
+
+    @Override
+    public void createBranch(String projectId, String branchName, String sourceRef) {
+        sendJson(restClient.post()
+                        .uri(endpoint("/projects/" + encodeProject(projectId) + "/repository/branches")),
+                java.util.Map.of("branch", branchName, "ref", sourceRef));
+    }
+
+    @Override
+    public String commitChanges(String projectId, String branchName, String commitMessage, List<FileChange> changes) {
+        List<java.util.Map<String, Object>> actions = new ArrayList<>();
+        for (FileChange change : changes) {
+            java.util.Map<String, Object> action = new java.util.LinkedHashMap<>();
+            action.put("action", change.action().name().toLowerCase());
+            action.put("file_path", change.filePath());
+            if (change.action() != FileChange.Action.DELETE && change.content() != null) {
+                action.put("content", change.content());
+            }
+            actions.add(action);
+        }
+        java.util.Map<String, Object> body = java.util.Map.of(
+                "branch", branchName,
+                "commit_message", commitMessage,
+                "actions", actions);
+        JsonNode n = sendJson(restClient.post()
+                        .uri(endpoint("/projects/" + encodeProject(projectId) + "/repository/commits")), body);
+        return text(n, "id");
+    }
+
+    @Override
+    public MergeRequestDetails createMergeRequest(String projectId, String sourceBranch, String targetBranch,
+                                                  String title, String description, List<String> labels) {
+        java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();
+        body.put("source_branch", sourceBranch);
+        body.put("target_branch", targetBranch);
+        body.put("title", title);
+        body.put("description", description);
+        if (labels != null && !labels.isEmpty()) body.put("labels", String.join(",", labels));
+        JsonNode n = sendJson(restClient.post()
+                        .uri(endpoint("/projects/" + encodeProject(projectId) + "/merge_requests")), body);
+        String iid = text(n, "iid");
+        return getMergeRequest(projectId, iid);
+    }
+
+    @Override
+    public String getPipelineJobLog(String projectId, String jobId) {
+        return restClient.get()
+                .uri(endpoint("/projects/" + encodeProject(projectId) + "/jobs/" + jobId + "/trace"))
+                .retrieve()
+                .body(String.class);
+    }
+
+    @Override
+    public List<String> getFailedJobIdsForPipeline(String projectId, String pipelineId) {
+        JsonNode array = getJson("/projects/" + encodeProject(projectId)
+                + "/pipelines/" + pipelineId + "/jobs?scope[]=failed");
+        List<String> ids = new ArrayList<>();
+        if (array.isArray()) {
+            for (JsonNode job : array) {
+                if (job.path("status").asText().equals("failed")) {
+                    ids.add(text(job, "id"));
+                }
+            }
+        }
+        return ids;
+    }
+
+    private static String text(JsonNode node, String field) {
+        if (node == null || node.isMissingNode() || node.isNull()) return null;
+        JsonNode value = node.get(field);
+        if (value == null || value.isNull()) return null;
+        return value.isTextual() ? value.textValue() : value.asText();
+    }
+
+    private static List<String> stringList(JsonNode node) {
+        List<String> values = new ArrayList<>();
+        if (node != null && node.isArray()) {
+            node.forEach(value -> values.add(value.asText()));
+        }
+        return values;
+    }
+}

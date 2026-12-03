@@ -1,0 +1,287 @@
+package com.willow.adapter.out;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.willow.adapter.out.model.ModelRouter;
+import com.willow.adapter.out.model.OllamaModelAdapter;
+import com.willow.adapter.out.model.OpenAiCompatibleModelAdapter;
+import com.willow.adapter.out.scm.GitLabAdapter;
+import com.willow.adapter.out.tracker.JiraAdapter;
+import com.willow.domain.model.FileChange;
+import com.willow.domain.model.RunBudgetContext;
+import com.willow.domain.model.UseCaseType;
+import com.willow.domain.port.out.ModelResponse;
+import com.willow.domain.port.out.PromptRequest;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.web.client.RestClient;
+
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class AdapterContractTest {
+
+    private HttpServer server;
+    private String baseUrl;
+    private final List<CapturedRequest> requests = new CopyOnWriteArrayList<>();
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    @BeforeEach
+    void startHttpServer() throws IOException {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getRawPath();
+            if (exchange.getRequestURI().getRawQuery() != null) {
+                path += "?" + exchange.getRequestURI().getRawQuery();
+            }
+            String requestBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            requests.add(new CapturedRequest(exchange.getRequestMethod(), path, requestBody,
+                    exchange.getRequestHeaders().getFirst("PRIVATE-TOKEN"),
+                    exchange.getRequestHeaders().getFirst("Authorization")));
+            String body = responseFor(exchange.getRequestMethod(), path);
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type",
+                    path.endsWith("/trace") ? "text/plain" : "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+        baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+    }
+
+    @AfterEach
+    void stopHttpServer() {
+        server.stop(0);
+    }
+
+    @Test
+    void gitLabAdapterMapsPortOperationsToRestContracts() throws Exception {
+        GitLabAdapter adapter = new GitLabAdapter(baseUrl + "/api/v4", "test-token");
+
+        var issue = adapter.getIssue("group/project", "4");
+        adapter.updateIssueLabels("group/project", "4", List.of("new-label"), List.of("old-label"));
+        adapter.postIssueComment("group/project", "4", "issue note");
+        var mr = adapter.getMergeRequest("group/project", "9");
+        var diffs = adapter.getMergeRequestDiffs("group/project", "9");
+        var commits = adapter.getMergeRequestCommitMessages("group/project", "9");
+        var discussions = adapter.getMergeRequestDiscussions("group/project", "9");
+        adapter.updateMergeRequest("group/project", "9", "updated", List.of("risk::high"), List.of("risk::low"));
+        adapter.postMergeRequestComment("group/project", "9", "mr note");
+        adapter.postInlineDiffComment("group/project", "9", "head", "base", "start",
+                "src/Main.java", 12, "inline note");
+        adapter.replyToDiscussion("group/project", "9", "discussion-1", "reply");
+        assertThat(adapter.getFileContent("group/project", "src/Main.java", "main"))
+                .contains("class Main {}");
+        assertThat(adapter.getDefaultBranch("group/project")).isEqualTo("main");
+        adapter.createBranch("group/project", "willow/fix", "main");
+        assertThat(adapter.commitChanges("group/project", "willow/fix", "fix",
+                List.of(new FileChange("src/Main.java", FileChange.Action.UPDATE, "class Main {}"))))
+                .isEqualTo("commit-sha");
+        assertThat(adapter.createMergeRequest("group/project", "willow/fix", "main",
+                "Fix", "description", List.of("willow::automated")).iid()).isEqualTo("9");
+        assertThat(adapter.getPipelineJobLog("group/project", "77")).isEqualTo("job output");
+        assertThat(adapter.getFailedJobIdsForPipeline("group/project", "88")).containsExactly("77");
+
+        assertThat(issue.labels()).containsExactly("existing");
+        assertThat(mr.headSha()).isEqualTo("head");
+        assertThat(diffs).singleElement().satisfies(diff -> {
+            assertThat(diff.additions()).isEqualTo(1);
+            assertThat(diff.deletions()).isEqualTo(1);
+        });
+        assertThat(commits).containsExactly("commit subject");
+        assertThat(discussions).singleElement().satisfies(discussion -> {
+            assertThat(discussion.discussionId()).isEqualTo("discussion-1");
+            assertThat(discussion.newLine()).isEqualTo(12);
+        });
+
+        assertThat(requests).allSatisfy(request -> assertThat(request.privateToken()).isEqualTo("test-token"));
+        assertThat(request("PUT", "/api/v4/projects/group%2Fproject/issues/4").body())
+                .contains("\"add_labels\":\"new-label\"", "\"remove_labels\":\"old-label\"");
+        assertThat(request("POST", "/api/v4/projects/group%2Fproject/merge_requests/9/discussions").body())
+                .contains("\"position_type\":\"text\"", "\"new_line\":12", "\"head_sha\":\"head\"");
+        assertThat(request("POST", "/api/v4/projects/group%2Fproject/repository/commits").body())
+                .contains("\"action\":\"update\"", "\"file_path\":\"src/Main.java\"");
+    }
+
+    @Test
+    void jiraAdapterReadsAdfAndPerformsLinkAndConfiguredTransition() {
+        JiraAdapter adapter = new JiraAdapter(
+                RestClient.builder().baseUrl(baseUrl + "/jira").build(),
+                objectMapper, true, baseUrl + "/jira", "customfield_criteria");
+
+        var workItem = adapter.findWorkItemByKey("ABC-42").orElseThrow();
+        adapter.linkMergeRequest("ABC-42", "https://gitlab.example/mr/9", "Fix");
+        adapter.transitionStatusIfConfigured("ABC-42", "In Progress");
+
+        assertThat(adapter.isEnabled()).isTrue();
+        assertThat(adapter.extractWorkItemKey("See abc-3 and ABC-42")).contains("ABC-42");
+        assertThat(workItem.title()).isEqualTo("Example issue");
+        assertThat(workItem.description()).isEqualTo("Description text");
+        assertThat(workItem.acceptanceCriteria()).isEqualTo("Ready criteria");
+        assertThat(workItem.webUrl()).endsWith("/browse/ABC-42");
+        assertThat(request("GET", "/jira/rest/api/3/issue/ABC-42").authorization()).isNull();
+        assertThat(request("POST", "/jira/rest/api/3/issue/ABC-42/comment").body())
+                .contains("https://gitlab.example/mr/9", "Fix");
+        assertThat(request("POST", "/jira/rest/api/3/issue/ABC-42/transitions").body())
+                .contains("\"id\":\"31\"");
+    }
+
+    @Test
+    void modelAdaptersAccountForCostAndRouteCallsByConfiguredProvider() {
+        OpenAiCompatibleModelAdapter openAi = new OpenAiCompatibleModelAdapter(
+                RestClient.builder().baseUrl(baseUrl + "/v1").build(),
+                objectMapper, "coding-model", 0.001, 0.003, 0.92);
+        OllamaModelAdapter ollama = new OllamaModelAdapter(
+                RestClient.builder().baseUrl(baseUrl + "/ollama").build(), objectMapper, "local-model");
+        ModelRouter router = new ModelRouter(Map.of(
+                "openai", openAi,
+                "ollama", ollama));
+        router.registerRoute("review-standard", "openai");
+        router.registerRoute("triage", "ollama");
+
+        var review = new PromptRequest(UseCaseType.MR_REVIEW, "system", "review", true, 200, 0.1);
+        var triage = new PromptRequest(UseCaseType.TRIAGE, "system", "triage", true, 80, 0.0);
+        var budget = new RunBudgetContext(10_000, 1.0);
+        ModelResponse[] responses = new ModelResponse[2];
+        ScopedValue.where(RunBudgetContext.CURRENT, budget).run(() -> {
+            responses[0] = router.complete(review);
+            responses[1] = router.complete(triage);
+        });
+
+        assertThat(responses[0].content()).isEqualTo("{\"ok\":true}");
+        assertThat(responses[0].estimatedCostEur()).isCloseTo(0.0046,
+                org.assertj.core.data.Offset.offset(1e-10));
+        assertThat(responses[0].inputTokens()).isEqualTo(2_000);
+        assertThat(responses[0].outputTokens()).isEqualTo(1_000);
+        assertThat(responses[0].providerName()).isEqualTo("openai-compatible");
+        assertThat(responses[1].estimatedCostEur()).isZero();
+        assertThat(responses[1].providerName()).isEqualTo("ollama");
+        assertThat(budget.tokensInput()).isEqualTo(2_100);
+        assertThat(budget.tokensOutput()).isEqualTo(1_050);
+        assertThat(budget.costEur()).isCloseTo(0.0046, org.assertj.core.data.Offset.offset(1e-10));
+        assertThat(request("POST", "/v1/chat/completions").body())
+                .contains("\"response_format\":{\"type\":\"json_object\"}", "\"max_tokens\":200");
+        assertThat(request("POST", "/ollama/api/chat").body())
+                .contains("\"format\":\"json\"", "\"num_predict\":80");
+
+        assertThatThrownBy(() -> router.route("unconfigured", review))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("No model route configured");
+    }
+
+    @Test
+    void modelAdaptersRejectCallsWhenExistingRunBudgetIsExhausted() {
+        OpenAiCompatibleModelAdapter adapter = new OpenAiCompatibleModelAdapter(
+                RestClient.builder().baseUrl(baseUrl + "/v1").build(),
+                objectMapper, "coding-model", 0.001, 0.003, 0.92);
+        RunBudgetContext budget = new RunBudgetContext(1, 1.0);
+        budget.recordUsage("prior", 1, 0, 0.0);
+
+        assertThatThrownBy(() -> ScopedValue.where(RunBudgetContext.CURRENT, budget)
+                .call(() -> adapter.complete(new PromptRequest(
+                        UseCaseType.MR_REVIEW, "system", "prompt", false, 10, 0.0))))
+                .isInstanceOf(com.willow.domain.model.BudgetExceededException.class);
+        assertThat(requests).isEmpty();
+    }
+
+    @Test
+    void openAiCompatibleAdapterRejectsResponsesWithoutUsageMetrics() {
+        OpenAiCompatibleModelAdapter adapter = new OpenAiCompatibleModelAdapter(
+                baseUrl + "/v1-no-usage", "", "coding-model", 0.001, 0.003, 0.92);
+
+        assertThatThrownBy(() -> adapter.complete(new PromptRequest(
+                UseCaseType.MR_REVIEW, "system", "prompt", false, 10, 0.0)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Invalid OpenAI-compatible model response");
+    }
+
+    private CapturedRequest request(String method, String path) {
+        return requests.stream()
+                .filter(request -> request.method().equals(method) && request.path().equals(path))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Missing request " + method + " " + path));
+    }
+
+    private String responseFor(String method, String path) {
+        if (path.endsWith("/issues/4") && method.equals("GET")) {
+            return """
+                    {"id":10,"iid":4,"title":"Issue title","description":"Details",
+                     "author":{"username":"alice"},"labels":["existing"],"state":"opened","web_url":"https://gitlab/4"}
+                    """;
+        }
+        if (path.endsWith("/merge_requests/9") && method.equals("GET")) {
+            return mergeRequestJson();
+        }
+        if (path.endsWith("/merge_requests") && method.equals("POST")) return "{\"iid\":9}";
+        if (path.endsWith("/merge_requests/9/diffs")) {
+            return """
+                    [{"old_path":"src/Main.java","new_path":"src/Main.java","new_file":false,
+                      "deleted_file":false,"renamed_file":false,"diff":"@@ -1 +1 @@\\n-old\\n+new"}]
+                    """;
+        }
+        if (path.endsWith("/merge_requests/9/commits")) return "[{\"message\":\"commit subject\"}]";
+        if (path.endsWith("/merge_requests/9/discussions")) {
+            return """
+                    [{"id":"discussion-1","notes":[{"id":2,"body":"Review note","author":{"username":"bob"},
+                      "position":{"new_path":"src/Main.java","new_line":12},"resolved":false}]}]
+                    """;
+        }
+        if (path.contains("/repository/files/")) {
+            return "{\"encoding\":\"base64\",\"content\":\""
+                    + Base64.getEncoder().encodeToString("class Main {}".getBytes(StandardCharsets.UTF_8)) + "\"}";
+        }
+        if (path.endsWith("/projects/group%2Fproject")) return "{\"default_branch\":\"main\"}";
+        if (path.endsWith("/repository/commits")) return "{\"id\":\"commit-sha\"}";
+        if (path.endsWith("/jobs/77/trace")) return "job output";
+        if (path.endsWith("/pipelines/88/jobs?scope[]=failed")) return "[{\"id\":77,\"status\":\"failed\"}]";
+        if (path.equals("/jira/rest/api/3/issue/ABC-42")) {
+            return """
+                    {"key":"ABC-42","fields":{"summary":"Example issue",
+                     "description":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Description text"}]}]},
+                     "customfield_criteria":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Ready criteria"}]}]},
+                     "status":{"name":"Open"}}}
+                    """;
+        }
+        if (path.equals("/jira/rest/api/3/issue/ABC-42/transitions") && method.equals("GET")) {
+            return "{\"transitions\":[{\"id\":\"31\",\"name\":\"In Progress\"}]}";
+        }
+        if (path.equals("/v1/chat/completions")) {
+            return """
+                    {"choices":[{"message":{"content":"{\\"ok\\":true}"}}],
+                     "usage":{"prompt_tokens":2000,"completion_tokens":1000}}
+                    """;
+        }
+        if (path.equals("/v1-no-usage/chat/completions")) {
+            return "{\"choices\":[{\"message\":{\"content\":\"no usage\"}}]}";
+        }
+        if (path.equals("/ollama/api/chat")) {
+            return """
+                    {"message":{"content":"local result"},"prompt_eval_count":100,"eval_count":50}
+                    """;
+        }
+        return "{}";
+    }
+
+    private String mergeRequestJson() {
+        return """
+                {"id":9,"iid":9,"title":"MR title","description":"MR description",
+                 "source_branch":"feature","target_branch":"main","diff_refs":{"head_sha":"head","base_sha":"base"},
+                 "draft":false,"author":{"username":"alice"},"labels":["risk::low"],
+                 "state":"opened","web_url":"https://gitlab/mr/9"}
+                """;
+    }
+
+    private record CapturedRequest(String method, String path, String body,
+                                   String privateToken, String authorization) {
+    }
+}

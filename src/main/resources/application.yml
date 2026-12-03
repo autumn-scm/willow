@@ -18,6 +18,15 @@ willow:
     jira-webhook-secret: ${JIRA_WEBHOOK_SECRET:}
     temp-workspace-root: ${WILLOW_TEMP_DIR:/tmp/willow-workspaces}
     bot-username: ${GITLAB_BOT_USERNAME:willow-bot}
+  gitlab:
+    base-url: ${GITLAB_BASE_URL:https://gitlab.com/api/v4}
+    private-token: ${GITLAB_PRIVATE_TOKEN:}
+  jira:
+    enabled: ${JIRA_ENABLED:false}
+    base-url: ${JIRA_BASE_URL:}
+    username: ${JIRA_USERNAME:}
+    api-token: ${JIRA_API_TOKEN:}
+    acceptance-criteria-field: ${JIRA_ACCEPTANCE_CRITERIA_FIELD:customfield_10000}
   billing:
     currency: EUR
     usd-to-eur-rate: ${USD_TO_EUR_RATE:0.92}
