@@ -108,8 +108,11 @@ public class TriageService implements WebhookTaskHandler {
             addIfValid(labelsToAdd, classification == null ? null : classification.priorityLabel(), PRIORITY_PREFIX);
         }
 
-        if (!labelsToAdd.isEmpty()) {
-            scmPort.updateIssueLabels(task.projectId(), task.targetIid(), List.copyOf(labelsToAdd), List.of());
+        List<String> missingLabels = labelsToAdd.stream()
+                .filter(label -> !issue.labels().contains(label))
+                .toList();
+        if (!missingLabels.isEmpty()) {
+            scmPort.updateIssueLabels(task.projectId(), task.targetIid(), missingLabels, List.of());
         }
 
         if (!hasAcceptanceCriteria

@@ -207,9 +207,7 @@ class WebhookIntakeTest {
                 }
                 """;
         assertThat(postWebhook("test-webhook-secret", "Issue Hook", "issue-update-existing-ready",
-                unchangedReadyLabel).getStatusCode().value()).isEqualTo(202);
-        WebhookTask triageOnly = handledTasks.poll(3, TimeUnit.SECONDS);
-        assertThat(triageOnly.useCase()).isEqualTo(UseCaseType.TRIAGE);
+                unchangedReadyLabel).getStatusCode().value()).isEqualTo(200);
         assertThat(handledTasks).isEmpty();
 
         String newlyReady = """
@@ -228,10 +226,8 @@ class WebhookIntakeTest {
                 """;
         assertThat(postWebhook("test-webhook-secret", "Issue Hook", "issue-add-ready",
                 newlyReady).getStatusCode().value()).isEqualTo(202);
-        WebhookTask first = handledTasks.poll(3, TimeUnit.SECONDS);
-        WebhookTask second = handledTasks.poll(3, TimeUnit.SECONDS);
-        assertThat(Set.of(first.useCase(), second.useCase()))
-                .containsExactlyInAnyOrder(UseCaseType.TRIAGE, UseCaseType.ISSUE_FIX);
+        assertThat(handledTasks.poll(3, TimeUnit.SECONDS).useCase()).isEqualTo(UseCaseType.ISSUE_FIX);
+        assertThat(handledTasks).isEmpty();
         assertThat(jdbcClient.sql("""
                         SELECT COUNT(*) FROM processed_events
                         WHERE event_key = 'ISSUE_FIX:44:72'
@@ -240,7 +236,36 @@ class WebhookIntakeTest {
                 .single()).isEqualTo(1);
 
         assertThat(postWebhook("test-webhook-secret", "Issue Hook", "issue-add-ready-retry",
-                newlyReady).getStatusCode().value()).isEqualTo(202);
+                newlyReady).getStatusCode().value()).isEqualTo(200);
+        assertThat(handledTasks).isEmpty();
+    }
+
+    @Test
+    void ignoresWillowLabelOnlyIssueUpdatesButStillTriagesContentChanges() throws Exception {
+        String labelOnlyUpdate = """
+                {
+                  "project": {"id": 45},
+                  "user": {"username": "project-token-bot"},
+                  "object_attributes": {"action": "update", "iid": 81},
+                  "labels": [{"title": "team::platform"}],
+                  "changes": {
+                    "labels": {
+                      "previous": [],
+                      "current": [{"title": "team::platform"}]
+                    }
+                  }
+                }
+                """;
+        assertThat(postWebhook("test-webhook-secret", "Issue Hook", "triage-label-update",
+                labelOnlyUpdate).getStatusCode().value()).isEqualTo(200);
+        assertThat(handledTasks).isEmpty();
+
+        String contentAndLabelUpdate = labelOnlyUpdate.replace(
+                "\"labels\": {",
+                "\"description\": {\"previous\": \"Old\", \"current\": \"New\"},\n"
+                        + "    \"labels\": {");
+        assertThat(postWebhook("test-webhook-secret", "Issue Hook", "triage-content-update",
+                contentAndLabelUpdate).getStatusCode().value()).isEqualTo(202);
         assertThat(handledTasks.poll(3, TimeUnit.SECONDS).useCase()).isEqualTo(UseCaseType.TRIAGE);
         assertThat(handledTasks).isEmpty();
     }

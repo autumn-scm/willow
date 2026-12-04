@@ -150,6 +150,7 @@ public class WebhookController {
             String rawBody,
             JsonNode payload) {
         JsonNode attributes = payload.path("object_attributes");
+        JsonNode changes = payload.path("changes");
         JsonNode labelChanges = payload.at("/changes/labels");
         JsonNode currentLabels = labelChanges.path("current");
         if (!currentLabels.isArray()) {
@@ -171,7 +172,8 @@ public class WebhookController {
                 text(attributes.path("iid")),
                 labels(currentLabels),
                 labels(labelChanges.path("previous")),
-                labelChanges.path("previous").isArray(),
+                labelChanges.isObject(),
+                changes.has("title") || changes.has("description"),
                 firstText(attributes.path("noteable_iid"), payload.at("/merge_request/iid"),
                         attributes.path("iid")),
                 firstText(attributes.at("/last_commit/id"), attributes.path("last_commit_id"),

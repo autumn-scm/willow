@@ -13,6 +13,7 @@ public record GitLabWebhookEvent(
         List<String> labels,
         List<String> previousLabels,
         boolean labelsChangePresent,
+        boolean issueContentChanged,
         String mergeRequestIid,
         String headSha,
         String oldRevision,

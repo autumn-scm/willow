@@ -53,6 +53,22 @@ class TriageServiceTest {
     }
 
     @Test
+    void doesNotWriteLabelsThatAreAlreadyApplied() {
+        RepositoryRules.TriageRule paymentRule = new RepositoryRules.TriageRule(
+                "Payments", List.of("payment"),
+                List.of("team::payments", "type::bug"), "priority::high");
+        givenIssue("Payment fails", "## Acceptance Criteria\n- It works",
+                List.of("team::payments", "type::bug", "priority::high"));
+        givenRules(new RepositoryRules.Triage(
+                "team::unassigned", "## Acceptance Criteria", true, List.of(paymentRule)));
+
+        assertThat(service.handle(task())).isEqualTo(RunStatus.COMPLETED);
+
+        verify(scmPort, never()).updateIssueLabels(any(), any(), any(), any());
+        verify(promptPipeline, never()).complete(any(PromptInput.class));
+    }
+
+    @Test
     void ambiguousIssueUsesModelLabelsAndPostsSuggestedCriteriaForHumanReview() {
         givenIssue("Improve exports", "Export should be easier.");
         givenRules(new RepositoryRules.Triage(
@@ -102,8 +118,12 @@ class TriageServiceTest {
     }
 
     private void givenIssue(String title, String description) {
+        givenIssue(title, description, List.of());
+    }
+
+    private void givenIssue(String title, String description, List<String> labels) {
         when(scmPort.getIssue("project", "42")).thenReturn(new IssueDetails(
-                "id", "42", "project", title, description, "author", List.of(), "opened", "url"));
+                "id", "42", "project", title, description, "author", labels, "opened", "url"));
     }
 
     private void givenRules(RepositoryRules.Triage triage) {

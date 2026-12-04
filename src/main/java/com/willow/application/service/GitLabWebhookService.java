@@ -117,8 +117,13 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
         }
         String lockKey = "gitlab:" + event.projectId() + ":issue:" + issueIid;
         List<RoutedTask> tasks = new ArrayList<>();
-        tasks.add(new RoutedTask(task(UseCaseType.TRIAGE, event.projectId(), "ISSUE", issueIid, lockKey,
-                Map.of("action", action)), null));
+        boolean triageRelevant = "open".equals(action)
+                || ("update".equals(action)
+                && (!event.labelsChangePresent() || event.issueContentChanged()));
+        if (triageRelevant) {
+            tasks.add(new RoutedTask(task(UseCaseType.TRIAGE, event.projectId(), "ISSUE", issueIid, lockKey,
+                    Map.of("action", action)), null));
+        }
 
         boolean readyLabelAdded = event.labels().contains("willow::ready")
                 && ("open".equals(action)

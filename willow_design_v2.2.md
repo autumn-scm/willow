@@ -488,7 +488,7 @@ Every prompt constructed by `PromptPipeline` **must** pass through `GuardrailsSe
 - **Endpoint:** `POST /api/webhooks/gitlab`
 - Verify `X-Gitlab-Token` header using constant-time comparison (`MessageDigest.isEqual`). Return `401` on mismatch.
 - `WebhookController` handles HTTP authentication, maps the GitLab JSON payload to an application event, and delegates to `WebhookIngestionUseCase`. `GitLabWebhookService` owns bot filtering, event routing, deduplication orchestration, and task-handler lookup; the controller maps the use-case result to `202`, `200`, or `400`.
-- Ignore events authored by Willow's own bot user (`willow.security.bot-username`) in the application service to prevent infinite comment/commit loops.
+- Ignore events authored by Willow's own bot user (`willow.security.bot-username`) in the application service to prevent infinite comment/commit loops. Ignore issue updates caused only by label changes for triage, so Willow's own label assignments cannot retrigger the LLM.
 - **Two-Layer Deduplication (SQLite `processed_events`):**
 
 1. **Webhook Delivery ID:** Check `GITLAB:<X-Gitlab-Event-UUID>` (fallback: SHA-256 of raw request body). If already present, return `200 OK` immediately.
@@ -498,7 +498,7 @@ Every prompt constructed by `PromptPipeline` **must** pass through `GuardrailsSe
 
 1. `Issue Hook` (`action` in `["open", "update"]`):
 
-- Dispatch `TRIAGE` (`lockKey = "gitlab:" + projectId + ":issue:" + issueIid`).
+- Dispatch `TRIAGE` (`lockKey = "gitlab:" + projectId + ":issue:" + issueIid`) for `open` events and `update` events that are not label-only changes (or that also change the title or description).
 - Dispatch `ISSUE_FIX` (`lockKey = "gitlab:" + projectId + ":issue:" + issueIid`) when an `open` event has the `"willow::ready"` label, or an `update` event's `changes.labels.previous` and `changes.labels.current` show that the label was newly added. Do not start another fix merely because an unrelated issue edit includes an already-present ready label.
 
 2. `Merge Request Hook` (`action` in `["open", "reopen", "update"]` where `oldrev` is present on `update`, i.e., new commits pushed):
