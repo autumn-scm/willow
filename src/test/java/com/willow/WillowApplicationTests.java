@@ -1,5 +1,6 @@
 package com.willow;
 
+import com.willow.application.service.GuardrailsService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -31,6 +32,9 @@ class WillowApplicationTests {
 
     @Autowired
     private JdbcClient jdbcClient;
+
+    @Autowired
+    private GuardrailsService guardrailsService;
 
     @Test
     void contextLoadsAndSqliteFlywaySchemaIsApplied() {
@@ -93,5 +97,34 @@ class WillowApplicationTests {
                 .query(String.class)
                 .single();
         assertThat(storedStatus).isEqualTo("COMPLETED");
+    }
+
+    @Test
+    void guardrailRedactionsPersistOnlyPatternAndCount() {
+        String projectId = "guardrail-" + UUID.randomUUID();
+        String secret = "sensitive-value-that-never-persists";
+
+        assertThat(guardrailsService.redact("password=" + secret, projectId)).doesNotContain(secret);
+
+        Integer eventCount = jdbcClient.sql("""
+                        SELECT COUNT(*)
+                        FROM kpi_feedback_events
+                        WHERE project_id = :projectId
+                          AND metric_type = 'GUARDRAIL_REDACTION'
+                        """)
+                .param("projectId", projectId)
+                .query(Integer.class)
+                .single();
+        String detailTag = jdbcClient.sql("""
+                        SELECT detail_tag
+                        FROM kpi_feedback_events
+                        WHERE project_id = :projectId
+                          AND metric_type = 'GUARDRAIL_REDACTION'
+                        """)
+                .param("projectId", projectId)
+                .query(String.class)
+                .single();
+        assertThat(eventCount).isEqualTo(1);
+        assertThat(detailTag).isEqualTo("GENERIC_SECRET");
     }
 }
