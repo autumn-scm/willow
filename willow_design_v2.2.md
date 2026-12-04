@@ -94,8 +94,8 @@ While the broader Autumn SCM concept includes Rust-based workspace isolation (_F
 Enforce strict package boundaries (verify with ArchUnit tests):
 
 - `com.willow.domain..` — Pure Java 25 + minimal annotations. **Zero** dependencies on `org.springframework.web`, `jakarta.persistence`, SQLite JDBC, HTTP clients, or Jackson YAML.
-- `com.willow.application..` — Atomic use-case services (`TriageService`, `ReviewService`, `FixerService`, `PipelineFixService`, `SecurityCheckService`) and `RunBudgetTracker`. Depends only on `domain`.
-- `com.willow.adapter.in..` — REST controllers (`WebhookController`, `DashboardController`) and Virtual Thread task dispatcher (`AtomicTaskDispatcher`).
+- `com.willow.application..` — Inbound use-case services and ports, atomic use-case services (`TriageService`, `ReviewService`, `FixerService`, `PipelineFixService`, `SecurityCheckService`), and `RunBudgetTracker`. May depend on `domain` and its own ports, but never on adapters.
+- `com.willow.adapter.in..` — Thin HTTP controllers (`WebhookController`, `DashboardController`), inbound payload mapping, and the Virtual Thread task-dispatcher adapter (`AtomicTaskDispatcher`).
 - `com.willow.adapter.out..` — Concrete implementations of `ScmPort`, `TrackerPort`, `ModelPort`, `SecurityScannerPort`, and lightweight SQLite JDBC repositories.
 
 ---
@@ -483,31 +483,32 @@ Every prompt constructed by `PromptPipeline` **must** pass through `GuardrailsSe
 
 ## 8. Event Intake, Concurrency Locks & Atomic Execution
 
-### 8.1 Webhook Mapping & Idempotency (`WebhookController`)
+### 8.1 Webhook Mapping & Idempotency (`WebhookController`, `GitLabWebhookService`)
 
 - **Endpoint:** `POST /api/webhooks/gitlab`
 - Verify `X-Gitlab-Token` header using constant-time comparison (`MessageDigest.isEqual`). Return `401` on mismatch.
-- Ignore events authored by Willow's own bot user (`willow.security.bot-username`) to prevent infinite comment/commit loops.
+- `WebhookController` handles HTTP authentication, maps the GitLab JSON payload to an application event, and delegates to `WebhookIngestionUseCase`. `GitLabWebhookService` owns bot filtering, event routing, deduplication orchestration, and task-handler lookup; the controller maps the use-case result to `202`, `200`, or `400`.
+- Ignore events authored by Willow's own bot user (`willow.security.bot-username`) in the application service to prevent infinite comment/commit loops.
 - **Two-Layer Deduplication (SQLite `processed_events`):**
 
 1. **Webhook Delivery ID:** Check `GITLAB:<X-Gitlab-Event-UUID>` (fallback: SHA-256 of raw request body). If already present, return `200 OK` immediately.
-2. **Semantic Action Key:** For commit-driven MR events, also check `MR_REVIEW:<projectId>:<mrIid>:<headSha>` (and `SECURITY_CHECK:<projectId>:<mrIid>:<headSha>`) so simultaneous `Push Hook` + `Merge Request Hook` deliveries never trigger duplicate LLM runs on the same commit.
+2. **Semantic Action Keys:** For commit-driven MR events, also check `MR_REVIEW:<projectId>:<mrIid>:<headSha>` and `SECURITY_CHECK:<projectId>:<mrIid>:<headSha>` so simultaneous deliveries never trigger duplicate runs on the same commit. For issue fixing, use `ISSUE_FIX:<projectId>:<issueIid>`; for comment fixes, use `COMMENT_FIX:<projectId>:<mrIid>:<noteId>` when the GitLab note ID is present. These keys suppress duplicate semantic work even when GitLab sends distinct delivery IDs and are subject to the same seven-day cleanup as delivery keys.
 
 - **Routing Rules (`X-Gitlab-Event`):**
 
 1. `Issue Hook` (`action` in `["open", "update"]`):
 
 - Dispatch `TRIAGE` (`lockKey = "gitlab:" + projectId + ":issue:" + issueIid`).
-- If labels contain `"willow::ready"` -> also dispatch `ISSUE_FIX` (`lockKey = "gitlab:" + projectId + ":issue:" + issueIid`).
+- Dispatch `ISSUE_FIX` (`lockKey = "gitlab:" + projectId + ":issue:" + issueIid`) when an `open` event has the `"willow::ready"` label, or an `update` event's `changes.labels.previous` and `changes.labels.current` show that the label was newly added. Do not start another fix merely because an unrelated issue edit includes an already-present ready label.
 
 2. `Merge Request Hook` (`action` in `["open", "reopen", "update"]` where `oldrev` is present on `update`, i.e., new commits pushed):
 
 - Dispatch `MR_REVIEW` (`lockKey = "gitlab:" + projectId + ":mr:" + mrIid`).
 - Dispatch `SECURITY_CHECK` (`lockKey = "gitlab:" + projectId + ":sec:" + mrIid`).
 
-3. `Note Hook` (`noteable_type == "MergeRequest"` and `note` contains `@willow` case-insensitively):
+3. `Note Hook` (`noteable_type == "MergeRequest"` and `note` contains a standalone `@willow` mention, case-insensitively):
 
-- Dispatch `COMMENT_FIX` (`lockKey = "gitlab:" + projectId + ":mr:" + mrIid`).
+- Dispatch `COMMENT_FIX` only when `action` is `"create"` or absent for older GitLab payloads; ignore note edits/deletions. A standalone mention must not match an email such as `contact@willow.be` or a longer handle such as `@willowsmith`. Use `COMMENT_FIX:<projectId>:<mrIid>:<noteId>` for semantic deduplication when `noteId` is available. The task lock is `gitlab:<projectId>:mr:<mrIid>`.
 
 4. `Pipeline Hook` (`object_attributes.status == "failed"` and `merge_request != null`):
 
@@ -515,10 +516,11 @@ Every prompt constructed by `PromptPipeline` **must** pass through `GuardrailsSe
 
 ### 8.2 Per-Target Locking & Atomic Virtual Thread Execution (`AtomicTaskDispatcher`)
 
-- When a webhook passes deduplication, `WebhookController` submits the task to `AtomicTaskDispatcher` and immediately returns `202 Accepted`.
+- When a webhook passes deduplication, `GitLabWebhookService` submits the task through the application dispatch port, implemented by `AtomicTaskDispatcher`; the controller immediately returns `202 Accepted`.
 - **In-Memory Striped Lock (`ConcurrentHashMap<String, ReentrantLock>`):**
 - Each Virtual Thread acquires the `ReentrantLock` for `lockKey` (e.g., `gitlab:123:mr:45`) before executing.
 - Because Virtual Threads unmount cleanly when blocked on `ReentrantLock`, waiting tasks consume negligible OS resources while guaranteeing that concurrent events on the same MR (e.g., `MR_REVIEW` and `@willow` `COMMENT_FIX`) execute sequentially without Git push conflicts.
+- `SECURITY_CHECK` intentionally uses a separate `gitlab:<projectId>:sec:<mrIid>` lock because it scans and reports without committing source changes; MR review and comment-fix work continue to share the MR lock.
 
 - **Atomic Execution & Budget Guard (`RunBudgetContext`):**
 - Scoped via Java 25 `ScopedValue<RunBudgetContext>` for the duration of the run.
@@ -667,7 +669,7 @@ AI coding agents implementing Willow from scratch must execute the following **8
 | **M1: Skeleton & Embedded SQLite**          | Spring Boot 4.2 + Java 25 setup, embedded SQLite (`willow.db`) + Flyway migration (`V1__init_willow_sqlite.sql`), domain models, outbound port interfaces, ArchUnit boundary test.              | `pom.xml`, `V1__init_willow_sqlite.sql`, `domain/model/*`, `domain/port/out/*`, `ArchitectureTest.java`                           | `./mvnw test` passes with SQLite temp DB and ArchUnit rules green (zero external DB container needed).                   |
 | **M2: Adapters (GitLab, Jira, LLM)**        | `GitLabAdapter` (REST client), `JiraAdapter`, `OpenAiCompatibleModelAdapter`, `OllamaModelAdapter`, `ModelRouter` (computing EUR cost directly from route config).                              | `adapter/out/scm/GitLabAdapter.java`, `adapter/out/tracker/JiraAdapter.java`, `adapter/out/model/*`                               | WireMock integration tests verify all `ScmPort`, `TrackerPort`, and `ModelPort` HTTP contracts and EUR cost calculation. |
 | **M3: Guardrails, Rules & Prompt Pipeline** | `.autumn/rules.yaml` + `AGENTS.md` loader (with TTL cache), `GuardrailsService` (secret/PII redaction), `PromptPipeline` (XML sandboxing).                                                      | `domain/service/RulesLoaderService.java`, `GuardrailsService.java`, `PromptPipeline.java`                                         | Unit tests prove secrets/PII are stripped and prompt injection delimiters are enforced.                                  |
-| **M4: Webhook Intake & Atomic Dispatcher**  | `WebhookController` (signature check, two-layer SQLite deduplication), `AtomicTaskDispatcher` (striped `ReentrantLock` + Virtual Threads + `ScopedValue` EUR budget guard + `kpi_logs` writer). | `adapter/in/web/WebhookController.java`, `adapter/in/worker/AtomicTaskDispatcher.java`, `application/RunBudgetContext.java`       | Integration test verifies duplicate webhook blocking, sequential locking per MR, and EUR budget cutoff.                  |
+| **M4: Webhook Intake & Atomic Dispatcher**  | Thin `WebhookController` (signature check and payload mapping), `GitLabWebhookService` (bot filtering, routing, two-layer SQLite deduplication, handler dispatch), and `AtomicTaskDispatcher` (per-target `ReentrantLock` + Virtual Threads + `ScopedValue` EUR budget guard + `kpi_logs` writer). | `adapter/in/web/WebhookController.java`, `application/port/in/WebhookIngestionUseCase.java`, `application/service/GitLabWebhookService.java`, `application/port/out/WebhookTaskDispatchPort.java`, `adapter/in/worker/AtomicTaskDispatcher.java`, `domain/model/RunBudgetContext.java` | Integration tests verify duplicate deliveries and semantic work blocking, issue-ready label transitions, note creation/mention matching, sequential locking, and EUR budget cutoff. |
 | **M5: UC1 (Issue Triage)**                  | `TriageService` (keyword rules first, conditional LLM classification, acceptance criteria drafting).                                                                                            | `application/usecase/TriageService.java`                                                                                          | End-to-end test: deterministic rule skips LLM; ambiguous issue invokes cheap model and comments AC.                      |
 | **M6: UC3 (MR Review & Summary)**           | `ReviewService` (risk score, Jira sync, `<!-- willow-summary -->` MR summary, forbidden imports check, inline review comments).                                                                 | `application/usecase/ReviewService.java`, `domain/service/RiskScorer.java`, `ConventionChecker.java`                              | End-to-end test verifies draft skip, risk labeling, forbidden import detection, and inline comments.                     |
 | **M7: UC2, UC4 & UC5 (Fixer & Pipeline)**   | `FixerService` (issue fix -> branch + MR; `@willow` thread fix -> commit), `DeterministicLogParser`, `PipelineFixService`.                                                                      | `application/usecase/FixerService.java`, `PipelineFixService.java`, `domain/service/DeterministicLogParser.java`                  | End-to-end tests verify branch/MR creation via GitLab API and log trimming before LLM summary.                           |
