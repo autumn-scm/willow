@@ -2,6 +2,7 @@ package com.willow.adapter.out.scm;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.willow.adapter.config.ConfigurationValueNormalizer;
 import com.willow.domain.model.DiffFile;
 import com.willow.domain.model.DiscussionThread;
 import com.willow.domain.model.FileChange;
@@ -54,21 +55,23 @@ public class GitLabAdapter implements ScmPort {
 
     private static RestClient createClient(String baseUrl, String privateToken) {
         String normalizedBaseUrl = stripTrailingSlash(baseUrl);
+        String normalizedPrivateToken = ConfigurationValueNormalizer.unquote(privateToken);
         return RestClient.builder()
                 .baseUrl(normalizedBaseUrl)
-                .defaultHeader("PRIVATE-TOKEN", privateToken == null ? "" : privateToken)
+                .defaultHeader("PRIVATE-TOKEN", normalizedPrivateToken == null ? "" : normalizedPrivateToken)
                 .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
                 .build();
     }
 
     private static String stripTrailingSlash(String value) {
-        if (value == null || value.isBlank()) {
+        String normalized = ConfigurationValueNormalizer.unquote(value);
+        if (normalized == null || normalized.isBlank()) {
             return "https://gitlab.com/api/v4";
         }
-        while (value.endsWith("/")) {
-            value = value.substring(0, value.length() - 1);
+        while (normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
         }
-        return value;
+        return normalized;
     }
 
     private String encodeProject(String projectId) {

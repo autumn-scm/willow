@@ -3,6 +3,7 @@ package com.willow.adapter.in.web;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.willow.adapter.config.ConfigurationValueNormalizer;
 import com.willow.application.port.in.WebhookIngestionUseCase;
 import com.willow.application.service.GitLabWebhookEvent;
 import com.willow.application.service.WebhookIngestionResult;
@@ -18,24 +19,39 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.GeneralSecurityException;
+import java.time.DateTimeException;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 @RestController
 @RequestMapping("/api/webhooks")
 public class WebhookController {
 
+    private static final Duration SIGNATURE_MAX_AGE = Duration.ofMinutes(5);
+    private static final String SIGNATURE_ALGORITHM = "HmacSHA256";
+
     private final ObjectMapper objectMapper;
     private final WebhookIngestionUseCase ingestionUseCase;
     private final byte[] webhookSecret;
+    private final String webhookSigningToken;
 
     public WebhookController(
             ObjectMapper objectMapper,
             WebhookIngestionUseCase ingestionUseCase,
-            @Value("${willow.security.gitlab-webhook-secret:}") String webhookSecret) {
+            @Value("${willow.security.gitlab-webhook-secret:}") String webhookSecret,
+            @Value("${willow.security.gitlab-webhook-signing-token:}") String webhookSigningToken) {
         this.objectMapper = objectMapper;
         this.ingestionUseCase = ingestionUseCase;
-        this.webhookSecret = webhookSecret.getBytes(StandardCharsets.UTF_8);
+        String normalizedSecret = ConfigurationValueNormalizer.unquote(webhookSecret);
+        this.webhookSecret = normalizedSecret == null
+                ? new byte[0] : normalizedSecret.getBytes(StandardCharsets.UTF_8);
+        this.webhookSigningToken = ConfigurationValueNormalizer.unquote(webhookSigningToken);
     }
 
     @PostMapping(path = "/gitlab", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -43,11 +59,15 @@ public class WebhookController {
             @RequestHeader(value = "X-Gitlab-Token", required = false) String token,
             @RequestHeader(value = "X-Gitlab-Event", required = false) String eventType,
             @RequestHeader(value = "X-Gitlab-Event-UUID", required = false) String eventUuid,
-            @RequestBody String rawBody) {
-        if (!validToken(token)) {
+            @RequestHeader(value = "webhook-id", required = false) String webhookId,
+            @RequestHeader(value = "webhook-timestamp", required = false) String webhookTimestamp,
+            @RequestHeader(value = "webhook-signature", required = false) String webhookSignature,
+            @RequestBody byte[] rawBodyBytes) {
+        if (!validAuthentication(token, webhookId, webhookTimestamp, webhookSignature, rawBodyBytes)) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
 
+        String rawBody = new String(rawBodyBytes, StandardCharsets.UTF_8);
         JsonNode payload;
         try {
             payload = objectMapper.readTree(rawBody);
@@ -67,10 +87,61 @@ public class WebhookController {
         };
     }
 
+    private boolean validAuthentication(
+            String token,
+            String webhookId,
+            String webhookTimestamp,
+            String webhookSignature,
+            byte[] rawBody) {
+        if (webhookSignature != null) {
+            return validSignature(webhookId, webhookTimestamp, webhookSignature, rawBody);
+        }
+        return validToken(token);
+    }
+
     private boolean validToken(String token) {
         return token != null
-                && webhookSecret.length > 0
+                && webhookSecret.length != 0
                 && MessageDigest.isEqual(webhookSecret, token.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private boolean validSignature(String webhookId, String webhookTimestamp, String signatures, byte[] rawBody) {
+        if (webhookSigningToken == null || webhookSigningToken.isBlank()
+                || !webhookSigningToken.startsWith("whsec_")
+                || webhookId == null || webhookId.isBlank()
+                || webhookTimestamp == null || signatures == null || signatures.isBlank()) {
+            return false;
+        }
+
+        Instant timestamp;
+        try {
+            timestamp = Instant.ofEpochSecond(Long.parseLong(webhookTimestamp));
+        } catch (NumberFormatException | DateTimeException exception) {
+            return false;
+        }
+        Instant now = Instant.now();
+        if (timestamp.isBefore(now.minus(SIGNATURE_MAX_AGE))
+                || timestamp.isAfter(now.plus(SIGNATURE_MAX_AGE))) {
+            return false;
+        }
+
+        try {
+            byte[] encodedKey = Base64.getDecoder().decode(webhookSigningToken.substring("whsec_".length()));
+            Mac mac = Mac.getInstance(SIGNATURE_ALGORITHM);
+            mac.init(new SecretKeySpec(encodedKey, SIGNATURE_ALGORITHM));
+            mac.update((webhookId + "." + webhookTimestamp + ".").getBytes(StandardCharsets.UTF_8));
+            String expected = "v1," + Base64.getEncoder().encodeToString(mac.doFinal(rawBody));
+            byte[] expectedBytes = expected.getBytes(StandardCharsets.UTF_8);
+            boolean matched = false;
+            for (String signature : signatures.trim().split("\\s+")) {
+                matched |= MessageDigest.isEqual(expectedBytes, signature.getBytes(StandardCharsets.UTF_8));
+            }
+            return matched;
+        } catch (IllegalArgumentException exception) {
+            return false;
+        } catch (GeneralSecurityException exception) {
+            throw new IllegalStateException("HMAC-SHA256 is unavailable", exception);
+        }
     }
 
     private static GitLabWebhookEvent toEvent(

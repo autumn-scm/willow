@@ -319,7 +319,8 @@ class WebhookIntakeTest {
 
     private org.springframework.http.ResponseEntity<Void> postWebhook(
             String token, String event, String eventUuid, String body) {
-        return webhookController.receiveGitLabWebhook(token, event, eventUuid, body);
+        return webhookController.receiveGitLabWebhook(
+                token, event, eventUuid, null, null, null, body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     private static void await(CountDownLatch latch) {

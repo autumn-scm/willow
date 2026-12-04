@@ -1,56 +1,95 @@
 spring:
-  application:
-    name: willow
-  threads:
-    virtual:
-      enabled: true
-  datasource:
-    url: jdbc:sqlite:${WILLOW_DB_PATH:./data/willow.db}?journal_mode=WAL&busy_timeout=5000&foreign_keys=ON
-    driver-class-name: org.sqlite.JDBC
-    hikari:
-      maximum-pool-size: 4 # SQLite allows 1 writer at a time; keep pool small with busy_timeout
-  flyway:
-    enabled: true
+    config:
+        import: optional:file:./.env[.properties]
+    application:
+        name: willow
+    threads:
+        virtual:
+            enabled: true
+    datasource:
+        url: jdbc:sqlite:${WILLOW_DB_PATH:./data/willow.db}?journal_mode=WAL&busy_timeout=5000&foreign_keys=ON
+        driver-class-name: org.sqlite.JDBC
+        hikari:
+            maximum-pool-size: 4 # SQLite allows 1 writer at a time; keep pool small with busy_timeout
+    flyway:
+        enabled: true
 
 willow:
-  security:
-    gitlab-webhook-secret: ${GITLAB_WEBHOOK_SECRET:}
-    jira-webhook-secret: ${JIRA_WEBHOOK_SECRET:}
-    temp-workspace-root: ${WILLOW_TEMP_DIR:/tmp/willow-workspaces}
-    bot-username: ${GITLAB_BOT_USERNAME:willow-bot}
-  gitlab:
-    base-url: ${GITLAB_BASE_URL:https://gitlab.com/api/v4}
-    private-token: ${GITLAB_PRIVATE_TOKEN:}
-  jira:
-    enabled: ${JIRA_ENABLED:false}
-    base-url: ${JIRA_BASE_URL:}
-    username: ${JIRA_USERNAME:}
-    api-token: ${JIRA_API_TOKEN:}
-    acceptance-criteria-field: ${JIRA_ACCEPTANCE_CRITERIA_FIELD:customfield_10000}
-  billing:
-    currency: EUR
-  budgets:
-    default-max-tokens-per-job: 32000
-    default-max-cost-eur-per-job: 0.25
-    max-pipeline-fix-attempts: 2
-  models:
-    providers:
-      local-ollama:
-        type: ollama
-        base-url: ${OLLAMA_BASE_URL:http://localhost:11434}
-        api-key: "none"
-      corporate-gateway:
-        type: openai-compatible
-        base-url: ${LLM_GATEWAY_URL:https://llm-gateway.internal/v1}
-        api-key: ${LLM_GATEWAY_API_KEY:}
-    routing:
-      triage: { provider: local-ollama, model: "qwen2.5-coder:7b", costEurPer1kIn: 0.0, costEurPer1kOut: 0.0 }
-      summary: { provider: local-ollama, model: "qwen2.5-coder:7b", costEurPer1kIn: 0.0, costEurPer1kOut: 0.0 }
-      pipeline-summary: { provider: local-ollama, model: "qwen2.5-coder:7b", costEurPer1kIn: 0.0, costEurPer1kOut: 0.0 }
-      security-explain: { provider: local-ollama, model: "qwen2.5-coder:7b", costEurPer1kIn: 0.0, costEurPer1kOut: 0.0 }
-      review-standard: { provider: corporate-gateway, model: "default-coding-model", costEurPer1kIn: 0.0009, costEurPer1kOut: 0.0028 }
-      fixing: { provider: corporate-gateway, model: "strong-coding-model", costEurPer1kIn: 0.0028, costEurPer1kOut: 0.0138 }
-  scanners:
-    semgrep-bin: ${SEMGREP_BIN:semgrep}
-    gitleaks-bin: ${GITLEAKS_BIN:gitleaks}
-    trivy-bin: ${TRIVY_BIN:trivy}
+    security:
+        gitlab-webhook-secret: ${GITLAB_WEBHOOK_SECRET:}
+        gitlab-webhook-signing-token: ${GITLAB_WEBHOOK_SIGNING_TOKEN:}
+        jira-webhook-secret: ${JIRA_WEBHOOK_SECRET:}
+        temp-workspace-root: ${WILLOW_TEMP_DIR:/tmp/willow-workspaces}
+        bot-username: ${GITLAB_BOT_USERNAME:willow-bot}
+    gitlab:
+        base-url: ${GITLAB_BASE_URL:https://gitlab.com/api/v4}
+        private-token: ${GITLAB_PRIVATE_TOKEN:}
+    jira:
+        enabled: ${JIRA_ENABLED:false}
+        base-url: ${JIRA_BASE_URL:}
+        username: ${JIRA_USERNAME:}
+        api-token: ${JIRA_API_TOKEN:}
+        acceptance-criteria-field: ${JIRA_ACCEPTANCE_CRITERIA_FIELD:customfield_10000}
+    billing:
+        currency: EUR
+    budgets:
+        default-max-tokens-per-job: 32000
+        default-max-cost-eur-per-job: 0.25
+        max-pipeline-fix-attempts: 2
+    models:
+        providers:
+            local-ollama:
+                type: ollama
+                base-url: ${OLLAMA_BASE_URL:http://localhost:11434}
+                api-key: "none"
+            corporate-gateway:
+                type: openai-compatible
+                base-url: ${LLM_GATEWAY_URL:https://llm-gateway.internal/v1}
+                api-key: ${LLM_GATEWAY_API_KEY:}
+        routing:
+            triage:
+                {
+                    provider: local-ollama,
+                    model: "qwen2.5-coder:3b",
+                    costEurPer1kIn: 0.0,
+                    costEurPer1kOut: 0.0,
+                }
+            summary:
+                {
+                    provider: local-ollama,
+                    model: "qwen2.5-coder:7b",
+                    costEurPer1kIn: 0.0,
+                    costEurPer1kOut: 0.0,
+                }
+            pipeline-summary:
+                {
+                    provider: local-ollama,
+                    model: "qwen2.5-coder:7b",
+                    costEurPer1kIn: 0.0,
+                    costEurPer1kOut: 0.0,
+                }
+            security-explain:
+                {
+                    provider: local-ollama,
+                    model: "qwen2.5-coder:7b",
+                    costEurPer1kIn: 0.0,
+                    costEurPer1kOut: 0.0,
+                }
+            review-standard:
+                {
+                    provider: corporate-gateway,
+                    model: "default-coding-model",
+                    costEurPer1kIn: 0.0009,
+                    costEurPer1kOut: 0.0028,
+                }
+            fixing:
+                {
+                    provider: corporate-gateway,
+                    model: "strong-coding-model",
+                    costEurPer1kIn: 0.0028,
+                    costEurPer1kOut: 0.0138,
+                }
+    scanners:
+        semgrep-bin: ${SEMGREP_BIN:semgrep}
+        gitleaks-bin: ${GITLEAKS_BIN:gitleaks}
+        trivy-bin: ${TRIVY_BIN:trivy}

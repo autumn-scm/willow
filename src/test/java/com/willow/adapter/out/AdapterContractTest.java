@@ -113,6 +113,17 @@ class AdapterContractTest {
     }
 
     @Test
+    void gitLabAdapterRemovesQuotesFromDotEnvConfigurationValues() {
+        GitLabAdapter adapter = new GitLabAdapter(
+                "\"" + baseUrl + "/api/v4\"", "\"quoted-token\"");
+
+        adapter.getIssue("group/project", "4");
+
+        assertThat(request("GET", "/api/v4/projects/group%2Fproject/issues/4").privateToken())
+                .isEqualTo("quoted-token");
+    }
+
+    @Test
     void jiraAdapterReadsAdfAndPerformsLinkAndConfiguredTransition() {
         JiraAdapter adapter = new JiraAdapter(
                 RestClient.builder().baseUrl(baseUrl + "/jira").build(),
