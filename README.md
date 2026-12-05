@@ -28,7 +28,7 @@ branch. See [docs/rules.md](docs/rules.md) for the issue triage rules and exampl
 ## Test issue triage with a local LLM
 
 1. Install [Ollama](https://ollama.com/) and pull the model selected by the `triage`
-   route in `src/main/resources/application.yml` (currently `qwen2.5-coder:3b`):
+   route in `src/main/resources/application.yml`:
 
     ```powershell
     ollama pull qwen2.5-coder:3b

@@ -47,7 +47,8 @@ public class PromptPipeline {
                 guardrails.redact(userPrompt, input.projectId()),
                 input.expectJson(),
                 input.maxOutputTokens(),
-                input.temperature()
+                input.temperature(),
+                input.modelRoute()
         );
         return modelPort.complete(request);
     }

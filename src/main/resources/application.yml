@@ -57,35 +57,35 @@ willow:
             summary:
                 {
                     provider: local-ollama,
-                    model: "qwen2.5-coder:7b",
+                    model: "qwen2.5-coder:3b",
                     costEurPer1kIn: 0.0,
                     costEurPer1kOut: 0.0,
                 }
             pipeline-summary:
                 {
                     provider: local-ollama,
-                    model: "qwen2.5-coder:7b",
+                    model: "qwen2.5-coder:3b",
                     costEurPer1kIn: 0.0,
                     costEurPer1kOut: 0.0,
                 }
             security-explain:
                 {
                     provider: local-ollama,
-                    model: "qwen2.5-coder:7b",
+                    model: "qwen2.5-coder:3b",
                     costEurPer1kIn: 0.0,
                     costEurPer1kOut: 0.0,
                 }
             review-standard:
                 {
-                    provider: corporate-gateway,
-                    model: "default-coding-model",
+                    provider: local-ollama,
+                    model: "qwen2.5-coder:3b",
                     costEurPer1kIn: 0.0009,
                     costEurPer1kOut: 0.0028,
                 }
             fixing:
                 {
-                    provider: corporate-gateway,
-                    model: "strong-coding-model",
+                    provider: local-ollama,
+                    model: "qwen2.5-coder:3b",
                     costEurPer1kIn: 0.0028,
                     costEurPer1kOut: 0.0138,
                 }

@@ -84,7 +84,9 @@ public class ModelRouter implements ModelPort {
 
     @Override
     public ModelResponse complete(PromptRequest request) {
-        String routeName = useCaseRoutes.get(request.useCase());
+        String routeName = request.modelRoute() == null
+                ? useCaseRoutes.get(request.useCase())
+                : request.modelRoute();
         if (routeName == null) {
             throw new IllegalStateException("No model route mapped for use case " + request.useCase());
         }

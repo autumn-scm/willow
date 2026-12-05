@@ -6,6 +6,8 @@ import com.willow.domain.model.RunStatus;
 import com.willow.domain.model.UseCaseType;
 import com.willow.domain.model.WebhookDeduplicationResult;
 import com.willow.domain.port.out.WebhookDeduplicationPort;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -23,6 +25,7 @@ import java.util.stream.Collectors;
 @Service
 public class GitLabWebhookService implements WebhookIngestionUseCase {
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(GitLabWebhookService.class);
     private static final Pattern WILLOW_MENTION =
             Pattern.compile("(?<![\\w.-])@willow\\b", Pattern.CASE_INSENSITIVE);
 
@@ -50,7 +53,17 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
             return WebhookIngestionResult.IGNORED;
         }
 
-        List<RoutedTask> routedTasks = route(event);
+        List<RoutedTask> routedTasks = route(event).stream()
+                .filter(routedTask -> {
+                    if (handlers.containsKey(routedTask.task().useCase())) {
+                        return true;
+                    }
+                    LOGGER.warn("Skipping webhook task for unimplemented use case: useCase={}, projectId={}, target={}",
+                            routedTask.task().useCase(), routedTask.task().projectId(),
+                            routedTask.task().targetIid());
+                    return false;
+                })
+                .toList();
         if (routedTasks.isEmpty()) {
             return WebhookIngestionResult.IGNORED;
         }

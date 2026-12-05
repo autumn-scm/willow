@@ -93,6 +93,7 @@ class AdapterContractTest {
 
         assertThat(issue.labels()).containsExactly("existing");
         assertThat(mr.headSha()).isEqualTo("head");
+        assertThat(mr.startSha()).isEqualTo("start");
         assertThat(diffs).singleElement().satisfies(diff -> {
             assertThat(diff.additions()).isEqualTo(1);
             assertThat(diff.deletions()).isEqualTo(1);
@@ -107,7 +108,8 @@ class AdapterContractTest {
         assertThat(request("PUT", "/api/v4/projects/group%2Fproject/issues/4").body())
                 .contains("\"add_labels\":\"new-label\"", "\"remove_labels\":\"old-label\"");
         assertThat(request("POST", "/api/v4/projects/group%2Fproject/merge_requests/9/discussions").body())
-                .contains("\"position_type\":\"text\"", "\"new_line\":12", "\"head_sha\":\"head\"");
+                .contains("\"position_type\":\"text\"", "\"new_line\":12",
+                        "\"head_sha\":\"head\"", "\"start_sha\":\"start\"");
         assertThat(request("POST", "/api/v4/projects/group%2Fproject/repository/commits").body())
                 .contains("\"action\":\"update\"", "\"file_path\":\"src/Main.java\"");
     }
@@ -151,14 +153,17 @@ class AdapterContractTest {
         ModelRouter router = new ModelRouter(modelProperties(baseUrl + "/v1"), objectMapper);
 
         var review = new PromptRequest(UseCaseType.MR_REVIEW, "system", "review", true, 200, 0.1);
+        var summary = new PromptRequest(
+                UseCaseType.MR_REVIEW, "system", "summary", false, 200, 0.1, "summary");
         var triage = new PromptRequest(UseCaseType.TRIAGE, "system", "triage", true, 80, 0.0);
         var fixing = new PromptRequest(UseCaseType.ISSUE_FIX, "system", "fix", true, 200, 0.1);
         var budget = new RunBudgetContext(10_000, 1.0);
-        ModelResponse[] responses = new ModelResponse[3];
+        ModelResponse[] responses = new ModelResponse[4];
         ScopedValue.where(RunBudgetContext.CURRENT, budget).run(() -> {
             responses[0] = router.complete(review);
-            responses[1] = router.complete(triage);
-            responses[2] = router.complete(fixing);
+            responses[1] = router.complete(summary);
+            responses[2] = router.complete(triage);
+            responses[3] = router.complete(fixing);
         });
 
         assertThat(responses[0].content()).isEqualTo("{\"ok\":true}");
@@ -169,16 +174,27 @@ class AdapterContractTest {
         assertThat(responses[0].providerName()).isEqualTo("corporate-gateway");
         assertThat(responses[1].estimatedCostEur()).isZero();
         assertThat(responses[1].providerName()).isEqualTo("local-ollama");
-        assertThat(responses[2].modelName()).isEqualTo("strong-coding-model");
-        assertThat(responses[2].estimatedCostEur()).isCloseTo(0.0194,
+        assertThat(responses[2].estimatedCostEur()).isZero();
+        assertThat(responses[2].providerName()).isEqualTo("local-ollama");
+        assertThat(responses[3].modelName()).isEqualTo("strong-coding-model");
+        assertThat(responses[3].estimatedCostEur()).isCloseTo(0.0194,
                 org.assertj.core.data.Offset.offset(1e-10));
-        assertThat(budget.tokensInput()).isEqualTo(4_100);
-        assertThat(budget.tokensOutput()).isEqualTo(2_050);
+        assertThat(budget.tokensInput()).isEqualTo(4_200);
+        assertThat(budget.tokensOutput()).isEqualTo(2_100);
         assertThat(budget.costEur()).isCloseTo(0.024, org.assertj.core.data.Offset.offset(1e-10));
         assertThat(request("POST", "/v1/chat/completions").body())
                 .contains("\"response_format\":{\"type\":\"json_object\"}", "\"max_tokens\":200");
-        assertThat(request("POST", "/ollama/api/chat").body())
-                .contains("\"format\":\"json\"", "\"num_predict\":80");
+        assertThat(requests).anySatisfy(captured -> {
+            assertThat(captured.path()).isEqualTo("/ollama/api/chat");
+            assertThat(captured.body()).contains("\"format\":\"json\"", "\"num_predict\":80");
+        });
+        assertThat(requests).anySatisfy(captured ->
+                assertThat(captured.path()).isEqualTo("/ollama/api/chat")
+                        .as("summary route uses local provider, not the review gateway"));
+        assertThat(requests).anySatisfy(captured -> {
+            assertThat(captured.path()).isEqualTo("/ollama/api/chat");
+            assertThat(captured.body()).contains("\"content\":\"summary\"");
+        });
         assertThat(requests).anySatisfy(captured ->
                 assertThat(captured.body()).contains("\"model\":\"strong-coding-model\""));
 
@@ -221,6 +237,8 @@ class AdapterContractTest {
                         "triage", new ModelRoutingProperties.Route("local-ollama", "local-model", 0, 0),
                         "review-standard", new ModelRoutingProperties.Route(
                                 "corporate-gateway", "coding-model", 0.0009, 0.0028),
+                        "summary", new ModelRoutingProperties.Route(
+                                "local-ollama", "local-model", 0, 0),
                         "fixing", new ModelRoutingProperties.Route(
                                 "corporate-gateway", "strong-coding-model", 0.0028, 0.0138)));
     }
@@ -295,7 +313,7 @@ class AdapterContractTest {
     private String mergeRequestJson() {
         return """
                 {"id":9,"iid":9,"title":"MR title","description":"MR description",
-                 "source_branch":"feature","target_branch":"main","diff_refs":{"head_sha":"head","base_sha":"base"},
+                 "source_branch":"feature","target_branch":"main","diff_refs":{"head_sha":"head","base_sha":"base","start_sha":"start"},
                  "draft":false,"author":{"username":"alice"},"labels":["risk::low"],
                  "state":"opened","web_url":"https://gitlab/mr/9"}
                 """;

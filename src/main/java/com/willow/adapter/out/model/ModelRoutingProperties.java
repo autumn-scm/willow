@@ -20,8 +20,9 @@ public record ModelRoutingProperties(
             if (type == null || type.isBlank()) {
                 throw new IllegalArgumentException("Model provider type must not be blank");
             }
-            if (baseUrl == null || baseUrl.isBlank()) {
-                throw new IllegalArgumentException("Model provider base URL must not be blank");
+            baseUrl = Objects.requireNonNullElse(baseUrl, "");
+            if (baseUrl.isBlank()) {
+                baseUrl = "http://localhost:11434";
             }
             apiKey = Objects.requireNonNullElse(apiKey, "");
         }

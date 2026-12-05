@@ -13,11 +13,24 @@ public record PromptRequest(
         String userPrompt,
         boolean expectJson,
         int maxOutputTokens,
-        double temperature
+        double temperature,
+        String modelRoute
 ) {
+    public PromptRequest(
+            UseCaseType useCase,
+            String systemPrompt,
+            String userPrompt,
+            boolean expectJson,
+            int maxOutputTokens,
+            double temperature
+    ) {
+        this(useCase, systemPrompt, userPrompt, expectJson, maxOutputTokens, temperature, null);
+    }
+
     public PromptRequest {
         Objects.requireNonNull(useCase, "useCase must not be null");
         Objects.requireNonNull(systemPrompt, "systemPrompt must not be null");
         Objects.requireNonNull(userPrompt, "userPrompt must not be null");
+        modelRoute = modelRoute == null || modelRoute.isBlank() ? null : modelRoute.trim();
     }
 }

@@ -155,6 +155,7 @@ public class GitLabAdapter implements ScmPort {
                 text(n, "target_branch"),
                 text(refs, "head_sha"),
                 text(refs, "base_sha"),
+                text(refs, "start_sha"),
                 n.path("draft").asBoolean(n.path("work_in_progress").asBoolean(false)),
                 n.path("author").path("username").asText(null),
                 stringList(n.path("labels")),
