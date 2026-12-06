@@ -12,6 +12,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
 import java.util.Comparator;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -63,6 +64,8 @@ public class AtomicTaskDispatcher implements WebhookTaskDispatchPort {
         ReentrantLock lock = locks.computeIfAbsent(task.lockKey(), ignored -> new ReentrantLock());
         lock.lock();
         try {
+            LOGGER.info("Started task: useCase={}, projectId={}, target={}:{}",
+                    task.useCase(), task.projectId(), task.targetType(), task.targetIid());
             RunStatus result = ScopedValue.where(RunBudgetContext.CURRENT, budget)
                     .call(() -> Objects.requireNonNull(action.run(), "Webhook task returned no run status"));
             status = result;
@@ -86,6 +89,12 @@ public class AtomicTaskDispatcher implements WebhookTaskDispatchPort {
         } finally {
             lock.unlock();
             long durationMs = Math.max(0, (System.nanoTime() - startedAt) / 1_000_000);
+            if (status == RunStatus.COMPLETED || status == RunStatus.SKIPPED) {
+                LOGGER.info("Finished task: useCase={}, projectId={}, target={}:{}, status={}, models={}, tokens={}/{}, costEur={}, durationMs={}",
+                        task.useCase(), task.projectId(), task.targetType(), task.targetIid(), status,
+                        formatModelsUsed(budget), budget.tokensInput(), budget.tokensOutput(),
+                        String.format(Locale.ROOT, "%.4f", budget.costEur()), durationMs);
+            }
             try {
                 writeKpi(task, status, budget, durationMs, decisionSummary);
             } catch (RuntimeException exception) {
@@ -95,18 +104,20 @@ public class AtomicTaskDispatcher implements WebhookTaskDispatchPort {
         }
     }
 
+    private static String formatModelsUsed(RunBudgetContext budget) {
+        String modelsUsed = budget.modelsUsed().stream()
+                .sorted(Comparator.naturalOrder())
+                .collect(Collectors.joining(","));
+        return modelsUsed.isEmpty() ? "NONE (deterministic)" : modelsUsed;
+    }
+
     private void writeKpi(
             WebhookTask task,
             RunStatus status,
             RunBudgetContext budget,
             long durationMs,
             String decisionSummary) {
-        String modelsUsed = budget.modelsUsed().stream()
-                .sorted(Comparator.naturalOrder())
-                .collect(Collectors.joining(","));
-        if (modelsUsed.isEmpty()) {
-            modelsUsed = "NONE (deterministic)";
-        }
+        String modelsUsed = formatModelsUsed(budget);
 
         jdbcClient.sql("""
                         INSERT INTO kpi_logs (

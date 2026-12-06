@@ -1,6 +1,8 @@
 package com.willow.application.service;
 
 import com.willow.domain.port.out.GuardrailRedactionPort;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.util.LinkedHashMap;
@@ -12,6 +14,7 @@ import java.util.regex.Pattern;
 @Service
 public class GuardrailsService {
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(GuardrailsService.class);
     private static final String UNKNOWN_PROJECT = "unknown";
     private static final Pattern GITLAB_TOKEN = Pattern.compile(
             "(?<![A-Za-z0-9_-])gl(?:pat|rt)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])");
@@ -53,6 +56,9 @@ public class GuardrailsService {
         redacted = replace(redacted, EMAIL, "[REDACTED_EMAIL]", "EMAIL", counts);
         redacted = replace(redacted, INTERNAL_IP, "[REDACTED_INTERNAL_IP]", "INTERNAL_IP", counts);
         redacted = redactHighEntropyTokens(redacted, counts);
+        if (!counts.isEmpty()) {
+            LOGGER.warn("Guardrails redacted sensitive content: projectId={}, matches={}", projectId, counts);
+        }
         counts.forEach((tag, count) -> metrics.record(projectId, tag, count));
         return redacted;
     }

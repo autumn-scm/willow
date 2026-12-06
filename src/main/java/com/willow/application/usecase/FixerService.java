@@ -21,6 +21,8 @@ import com.willow.domain.port.out.ModelResponse;
 import com.willow.domain.port.out.ScmPort;
 import com.willow.domain.service.ConventionChecker;
 import com.willow.domain.service.RiskScorer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -43,6 +45,7 @@ import java.util.regex.Pattern;
 @Service
 public class FixerService {
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(FixerService.class);
     private static final String PATCH_RESPONSE_CONTRACT = """
             Return only one JSON object with a non-empty "changes" array, "commitMessage", and either
             "mrSummary" or "explanation". Each change has "filePath", "action", and "content".
@@ -111,15 +114,21 @@ public class FixerService {
         RepositoryContext context = rulesLoader.load(task.projectId());
         RepositoryRules rules = context.rules();
         if (!rules.enabledUseCases().issueFix()) {
+            LOGGER.info("Issue fix skipped (disabled in repository rules): projectId={}, issue=#{}",
+                    task.projectId(), task.targetIid());
             return RunStatus.SKIPPED;
         }
         String readyLabel = botIdentity.label("ready");
         if (issue.labels().stream().noneMatch(label -> readyLabel.equalsIgnoreCase(label))
                 || "closed".equalsIgnoreCase(valueOrEmpty(issue.state()))) {
+            LOGGER.info("Issue fix skipped (missing ready label or closed): projectId={}, issue=#{}, state={}",
+                    task.projectId(), task.targetIid(), issue.state());
             return RunStatus.SKIPPED;
         }
         if (scmPort.hasOpenIssueFixMergeRequest(task.projectId(),
                 botIdentity.branch("issue-" + issue.iid() + "-"))) {
+            LOGGER.info("Issue fix skipped (open fix MR already exists): projectId={}, issue=#{}",
+                    task.projectId(), task.targetIid());
             return RunStatus.SKIPPED;
         }
 
@@ -145,10 +154,14 @@ public class FixerService {
         scmPort.createBranch(task.projectId(), branchName, context.defaultBranch());
         scmPort.commitChanges(task.projectId(), branchName, patch.commitMessage(), patch.changes());
         String description = "Closes #" + issue.iid() + "\n\n" + patch.mrSummary();
-        scmPort.createMergeRequest(task.projectId(), branchName, context.defaultBranch(),
-                patch.mrSummary(), description, List.of(botIdentity.label("automated")));
+        MergeRequestDetails createdMr = scmPort.createMergeRequest(task.projectId(), branchName,
+                context.defaultBranch(), patch.mrSummary(), description,
+                List.of(botIdentity.label("automated")));
         scmPort.updateIssueLabels(task.projectId(), issue.iid(),
                 List.of(botIdentity.label("in-review")), List.of(readyLabel));
+        LOGGER.info("Issue fix completed: projectId={}, issue=#{}, branch={}, mr=!{}, filesChanged={}",
+                task.projectId(), issue.iid(), branchName,
+                createdMr == null ? "?" : createdMr.iid(), patch.changes().size());
         return RunStatus.COMPLETED;
     }
 
@@ -156,6 +169,8 @@ public class FixerService {
         requireUseCase(task, UseCaseType.COMMENT_FIX);
         RepositoryContext context = rulesLoader.load(task.projectId());
         if (!context.rules().enabledUseCases().commentFix()) {
+            LOGGER.info("Comment fix skipped (disabled in repository rules): projectId={}, mr=!{}",
+                    task.projectId(), task.targetIid());
             return RunStatus.SKIPPED;
         }
         MergeRequestDetails mr = scmPort.getMergeRequest(task.projectId(), task.targetIid());
@@ -172,11 +187,15 @@ public class FixerService {
                 .orElse(null);
         if (request == null || request.filePath() == null || request.filePath().isBlank()
                 || mr.sourceBranch() == null || mr.sourceBranch().isBlank()) {
+            LOGGER.info("Comment fix skipped (missing discussion context or file path): projectId={}, mr=!{}, discussionId={}",
+                    task.projectId(), task.targetIid(), discussionId);
             return RunStatus.SKIPPED;
         }
         Optional<String> currentFile = scmPort.getFileContent(
                 task.projectId(), request.filePath(), mr.sourceBranch());
         if (currentFile.isEmpty()) {
+            LOGGER.info("Comment fix skipped (file not found on source branch): projectId={}, mr=!{}, branch={}, file={}",
+                    task.projectId(), task.targetIid(), mr.sourceBranch(), request.filePath());
             return RunStatus.SKIPPED;
         }
 
@@ -220,6 +239,9 @@ public class FixerService {
         }
         scmPort.replyToDiscussion(task.projectId(), task.targetIid(), discussionId,
                 "Opened proposal MR " + proposalReference + ": " + explanation);
+        LOGGER.info("Comment fix completed: projectId={}, mr=!{}, file={}, branch={}, proposalMr=!{}",
+                task.projectId(), mr.iid(), request.filePath(), branchName,
+                proposal == null ? "?" : proposal.iid());
         return RunStatus.COMPLETED;
     }
 
@@ -230,6 +252,8 @@ public class FixerService {
         RepositoryContext context = rulesLoader.load(projectId);
         MergeRequestDetails mr = scmPort.getMergeRequest(projectId, mergeRequestIid);
         if (mr.sourceBranch() == null || mr.sourceBranch().isBlank()) {
+            LOGGER.info("Pipeline auto-fix skipped (missing source branch): projectId={}, mr=!{}",
+                    projectId, mergeRequestIid);
             return RunStatus.SKIPPED;
         }
         List<DiffFile> diffs = scmPort.getMergeRequestDiffs(projectId, mergeRequestIid);
@@ -252,6 +276,8 @@ public class FixerService {
                 forgeContent);
         validatePatch(patch, context.rules(), List.of(), projectId);
         scmPort.commitChanges(projectId, mr.sourceBranch(), patch.commitMessage(), patch.changes());
+        LOGGER.info("Pipeline auto-fix committed: projectId={}, mr=!{}, branch={}, filesChanged={}",
+                projectId, mergeRequestIid, mr.sourceBranch(), patch.changes().size());
         return RunStatus.COMPLETED;
     }
 

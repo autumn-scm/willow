@@ -6,6 +6,8 @@ import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
 import com.willow.domain.port.out.ScmPort;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -18,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
 @Service
 public class RulesLoaderService {
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(RulesLoaderService.class);
     private static final String RULES_PATH = ".autumn/rules.yaml";
     private static final String AGENTS_PATH = "AGENTS.md";
     private static final Duration CACHE_TTL = Duration.ofMinutes(5);
@@ -64,6 +67,8 @@ public class RulesLoaderService {
         RepositoryRules rules = parseRules(projectId, rulesText);
         RepositoryContext context = new RepositoryContext(defaultBranch, rules, agentsMd);
         cache.put(projectId, new CachedContext(context, clock.millis() + cacheTtl.toMillis()));
+        LOGGER.info("Loaded repository config: projectId={}, defaultBranch={}, rulesYaml={}, agentsMdChars={}",
+                projectId, defaultBranch, rulesText != null ? "present" : "default", agentsMd.length());
         return context;
     }
 

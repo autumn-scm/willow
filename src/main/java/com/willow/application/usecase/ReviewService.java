@@ -20,6 +20,8 @@ import com.willow.domain.port.out.ScmPort;
 import com.willow.domain.port.out.TrackerPort;
 import com.willow.domain.service.ConventionChecker;
 import com.willow.domain.service.RiskScorer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.stereotype.Service;
@@ -36,6 +38,8 @@ import java.util.regex.Pattern;
 @Service
 @ConditionalOnMissingBean(name = "reviewHandler")
 public class ReviewService implements WebhookTaskHandler {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(ReviewService.class);
 
     private final ScmPort scmPort;
     private final TrackerPort trackerPort;
@@ -92,9 +96,13 @@ public class ReviewService implements WebhookTaskHandler {
         RepositoryContext context = rulesLoader.load(task.projectId());
         RepositoryRules rules = context.rules();
         if (!rules.enabledUseCases().mrReview()) {
+            LOGGER.info("MR review skipped (disabled in repository rules): projectId={}, mr=!{}",
+                    task.projectId(), task.targetIid());
             return RunStatus.SKIPPED;
         }
         if (mr.draft() && rules.review().skipDraftMrs()) {
+            LOGGER.info("MR review skipped (draft MR): projectId={}, mr=!{}",
+                    task.projectId(), task.targetIid());
             return RunStatus.SKIPPED;
         }
 
@@ -116,17 +124,20 @@ public class ReviewService implements WebhookTaskHandler {
                 .toList();
         scmPort.updateMergeRequest(task.projectId(), task.targetIid(), mr.description(),
                 List.of(riskLabel), existingRiskLabels);
+        LOGGER.info("MR review started: projectId={}, mr=!{}, diffFiles={}, risk={}",
+                task.projectId(), task.targetIid(), diffs.size(), risk);
 
         String acceptanceCriteria = syncTrackerAndGetAcceptance(task, mr);
-        addOrRefreshSummary(task, mr, diffs, rules, context, acceptanceCriteria);
+        boolean summaryUpdated = addOrRefreshSummary(task, mr, diffs, rules, context, acceptanceCriteria);
 
         List<ConventionChecker.ForbiddenImport> forbiddenImports = rules.conventions().forbiddenImports()
                 .stream()
                 .map(forbidden -> new ConventionChecker.ForbiddenImport(
                         forbidden.pattern(), forbidden.reason()))
                 .toList();
-        for (ConventionChecker.Violation violation : conventionChecker.findViolations(
-                diffs, forbiddenImports)) {
+        List<ConventionChecker.Violation> conventionViolations = conventionChecker.findViolations(
+                diffs, forbiddenImports);
+        for (ConventionChecker.Violation violation : conventionViolations) {
             scmPort.postInlineDiffComment(task.projectId(), task.targetIid(),
                     mr.headSha(), mr.baseSha(), startSha(mr),
                     violation.filePath(), violation.newLine(),
@@ -134,7 +145,10 @@ public class ReviewService implements WebhookTaskHandler {
                             + violation.reason());
         }
 
-        if (!diffs.isEmpty() && !allFilesMatchSkipPatterns(diffs, rules.review().skipAiReviewIfOnlyPaths())) {
+        int aiComments = 0;
+        boolean aiReviewSkipped = diffs.isEmpty()
+                || allFilesMatchSkipPatterns(diffs, rules.review().skipAiReviewIfOnlyPaths());
+        if (!aiReviewSkipped) {
             ModelResponse response = promptPipeline.complete(new PromptInput(
                     UseCaseType.MR_REVIEW,
                     reviewInstructions(rules.review().maxInlineComments()),
@@ -146,8 +160,11 @@ public class ReviewService implements WebhookTaskHandler {
                     2048,
                     0.1,
                     "review-standard"));
-            postReviewFindings(task, mr, diffs, rules.review(), response.content());
+            aiComments = postReviewFindings(task, mr, diffs, rules.review(), response.content());
         }
+        LOGGER.info("MR review completed: projectId={}, mr=!{}, summaryUpdated={}, conventionComments={}, aiComments={}, aiReviewSkipped={}",
+                task.projectId(), task.targetIid(), summaryUpdated, conventionViolations.size(),
+                aiComments, aiReviewSkipped);
         return RunStatus.COMPLETED;
     }
 
@@ -184,16 +201,16 @@ public class ReviewService implements WebhookTaskHandler {
         return null;
     }
 
-    private void addOrRefreshSummary(WebhookTask task,
-                                     MergeRequestDetails mr,
-                                     List<DiffFile> diffs,
-                                     RepositoryRules rules,
-                                     RepositoryContext context,
-                                     String acceptanceCriteria) {
+    private boolean addOrRefreshSummary(WebhookTask task,
+                                        MergeRequestDetails mr,
+                                        List<DiffFile> diffs,
+                                        RepositoryRules rules,
+                                        RepositoryContext context,
+                                        String acceptanceCriteria) {
         String description = valueOrEmpty(mr.description());
         String summaryMarker = botIdentity.marker("summary");
         if (!description.isBlank() && description.contains(summaryMarker)) {
-            return;
+            return false;
         }
         ModelResponse response = promptPipeline.complete(new PromptInput(
                 UseCaseType.MR_REVIEW,
@@ -215,15 +232,16 @@ public class ReviewService implements WebhookTaskHandler {
         String newDescription = description + separator + summary + "\n\n"
                 + botIdentity.marker("summary");
         scmPort.updateMergeRequest(task.projectId(), task.targetIid(), newDescription, List.of(), List.of());
+        return true;
     }
 
-    private void postReviewFindings(WebhookTask task,
-                                    MergeRequestDetails mr,
-                                    List<DiffFile> diffs,
-                                    RepositoryRules.Review review,
-                                    String content) {
+    private int postReviewFindings(WebhookTask task,
+                                   MergeRequestDetails mr,
+                                   List<DiffFile> diffs,
+                                   RepositoryRules.Review review,
+                                   String content) {
         if (review.maxInlineComments() <= 0) {
-            return;
+            return 0;
         }
         if (content == null || content.isBlank()) {
             throw new IllegalArgumentException("Review model returned an empty response");
@@ -266,6 +284,7 @@ public class ReviewService implements WebhookTaskHandler {
                     break;
                 }
             }
+            return posted;
         } catch (IOException exception) {
             throw new IllegalArgumentException("Review model returned invalid JSON", exception);
         }

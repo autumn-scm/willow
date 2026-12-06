@@ -7,6 +7,8 @@ import com.willow.adapter.config.ConfigurationValueNormalizer;
 import com.willow.application.port.in.WebhookIngestionUseCase;
 import com.willow.application.service.GitLabWebhookEvent;
 import com.willow.application.service.WebhookIngestionResult;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -33,6 +35,7 @@ import javax.crypto.spec.SecretKeySpec;
 @RequestMapping("/api/webhooks")
 public class WebhookController {
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(WebhookController.class);
     private static final Duration SIGNATURE_MAX_AGE = Duration.ofMinutes(5);
     private static final String SIGNATURE_ALGORITHM = "HmacSHA256";
 
@@ -64,6 +67,7 @@ public class WebhookController {
             @RequestHeader(value = "webhook-signature", required = false) String webhookSignature,
             @RequestBody byte[] rawBodyBytes) {
         if (!validAuthentication(token, webhookId, webhookTimestamp, webhookSignature, rawBodyBytes)) {
+            LOGGER.warn("Rejected GitLab webhook: invalid authentication (event={})", eventType);
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
 
@@ -72,9 +76,11 @@ public class WebhookController {
         try {
             payload = objectMapper.readTree(rawBody);
         } catch (JsonProcessingException exception) {
+            LOGGER.warn("Rejected GitLab webhook: malformed JSON payload (event={})", eventType);
             return ResponseEntity.badRequest().build();
         }
         if (payload == null || !payload.isObject()) {
+            LOGGER.warn("Rejected GitLab webhook: payload is not a JSON object (event={})", eventType);
             return ResponseEntity.badRequest().build();
         }
 

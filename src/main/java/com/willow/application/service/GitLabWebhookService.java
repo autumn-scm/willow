@@ -61,6 +61,8 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
     @Override
     public WebhookIngestionResult ingest(GitLabWebhookEvent event) {
         if (!botUsername.isBlank() && botUsername.equals(event.username())) {
+            LOGGER.info("Ignored GitLab webhook from bot user: event={}, projectId={}, user={}",
+                    event.eventType(), event.projectId(), event.username());
             return WebhookIngestionResult.IGNORED;
         }
 
@@ -76,9 +78,12 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
                 })
                 .toList();
         if (routedTasks.isEmpty()) {
+            LOGGER.info("Ignored GitLab webhook (no matching route): event={}, action={}, projectId={}",
+                    event.eventType(), event.action(), event.projectId());
             return WebhookIngestionResult.IGNORED;
         }
         if (event.projectId() == null) {
+            LOGGER.warn("Rejected GitLab webhook: missing projectId (event={})", event.eventType());
             return WebhookIngestionResult.INVALID_REQUEST;
         }
 
@@ -97,16 +102,24 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
                 routedTasks.getFirst().task().useCase(),
                 semanticKeys);
         if (!result.deliveryClaimed()) {
+            LOGGER.info("Ignored duplicate GitLab webhook delivery: event={}, projectId={}, deliveryKey={}",
+                    event.eventType(), event.projectId(), deliveryKey);
             return WebhookIngestionResult.IGNORED;
         }
 
         boolean dispatched = false;
         for (RoutedTask routedTask : routedTasks) {
+            WebhookTask task = routedTask.task();
             if (routedTask.semanticKey() != null
                     && !result.claimedSemanticKeys().contains(routedTask.semanticKey())) {
+                LOGGER.info("Skipped duplicate semantic task: useCase={}, projectId={}, target={}:{}, semanticKey={}",
+                        task.useCase(), task.projectId(), task.targetType(), task.targetIid(),
+                        routedTask.semanticKey());
                 continue;
             }
-            dispatchPort.dispatch(routedTask.task(), () -> handle(routedTask.task()));
+            dispatchPort.dispatch(task, () -> handle(task));
+            LOGGER.info("Received GitLab webhook -> dispatched: event={}, useCase={}, projectId={}, target={}:{}",
+                    event.eventType(), task.useCase(), task.projectId(), task.targetType(), task.targetIid());
             dispatched = true;
         }
         return dispatched ? WebhookIngestionResult.ACCEPTED : WebhookIngestionResult.IGNORED;

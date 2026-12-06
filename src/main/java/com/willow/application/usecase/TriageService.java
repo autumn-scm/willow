@@ -15,6 +15,8 @@ import com.willow.domain.model.RunStatus;
 import com.willow.domain.model.UseCaseType;
 import com.willow.domain.port.out.ModelResponse;
 import com.willow.domain.port.out.ScmPort;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.stereotype.Service;
 
@@ -30,6 +32,7 @@ import java.util.Set;
 @ConditionalOnMissingBean(name = "triageHandler")
 public class TriageService implements WebhookTaskHandler {
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(TriageService.class);
     private static final String TEAM_PREFIX = "team::";
     private static final String TYPE_PREFIX = "type::";
     private static final String PRIORITY_PREFIX = "priority::";
@@ -68,6 +71,8 @@ public class TriageService implements WebhookTaskHandler {
         RepositoryContext context = rulesLoader.load(task.projectId());
         RepositoryRules rules = context.rules();
         if (!rules.enabledUseCases().triage()) {
+            LOGGER.info("Triage skipped (disabled in repository rules): projectId={}, issue=#{}",
+                    task.projectId(), task.targetIid());
             return RunStatus.SKIPPED;
         }
 
@@ -117,6 +122,7 @@ public class TriageService implements WebhookTaskHandler {
             scmPort.updateIssueLabels(task.projectId(), task.targetIid(), missingLabels, List.of());
         }
 
+        boolean draftedAcceptanceCriteria = false;
         if (!hasAcceptanceCriteria
                 && triageRules.autoDraftAcceptanceCriteria()
                 && classification != null
@@ -125,7 +131,12 @@ public class TriageService implements WebhookTaskHandler {
             scmPort.postIssueComment(task.projectId(), task.targetIid(),
                     acceptanceCriteriaComment(triageRules.acceptanceCriteriaHeading(),
                             classification.suggestedAcceptanceCriteria()));
+            draftedAcceptanceCriteria = true;
         }
+        LOGGER.info("Triage completed: projectId={}, issue=#{}, mode={}, addedLabels={}, acDrafted={}",
+                task.projectId(), task.targetIid(),
+                classification != null ? "deterministic+llm" : "deterministic",
+                missingLabels, draftedAcceptanceCriteria);
         return RunStatus.COMPLETED;
     }
 

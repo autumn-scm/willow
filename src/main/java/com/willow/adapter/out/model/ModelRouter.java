@@ -6,6 +6,8 @@ import com.willow.domain.model.UseCaseType;
 import com.willow.domain.port.out.ModelPort;
 import com.willow.domain.port.out.ModelResponse;
 import com.willow.domain.port.out.PromptRequest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Primary;
 import org.springframework.stereotype.Component;
@@ -18,6 +20,8 @@ import java.util.Map;
 @Component
 @Primary
 public class ModelRouter implements ModelPort {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(ModelRouter.class);
 
     private final Map<String, ModelProviderAdapter> providers;
     private final Map<String, ModelRoutingProperties.Route> routes;
@@ -62,6 +66,8 @@ public class ModelRouter implements ModelPort {
         if (RunBudgetContext.CURRENT.isBound()) {
             RunBudgetContext.CURRENT.get().assertWithinBudget();
         }
+        LOGGER.info("Calling LLM: useCase={}, route={}, provider={}, model={}",
+                request.useCase(), routeName, route.provider(), route.model());
         ProviderModelResponse response = provider.complete(request, route.model());
         double costEur = (response.inputTokens() / 1000.0 * route.costEurPer1kIn())
                 + (response.outputTokens() / 1000.0 * route.costEurPer1kOut());
@@ -72,6 +78,9 @@ public class ModelRouter implements ModelPort {
             RunBudgetContext.CURRENT.get().recordUsage(
                     route.model(), response.inputTokens(), response.outputTokens(), costEur);
         }
+        LOGGER.info("LLM response: route={}, tokens={}/{}, costEur={}, latencyMs={}",
+                routeName, response.inputTokens(), response.outputTokens(),
+                String.format(Locale.ROOT, "%.4f", costEur), response.latencyMs());
         return new ModelResponse(
                 response.content(),
                 route.provider(),

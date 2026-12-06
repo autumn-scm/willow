@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.willow.domain.model.WorkItemDetails;
 import com.willow.domain.port.out.TrackerPort;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
@@ -20,6 +22,7 @@ import java.util.regex.Pattern;
 @Component
 public class JiraAdapter implements TrackerPort {
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(JiraAdapter.class);
     private static final Pattern WORK_ITEM_KEY = Pattern.compile("[A-Z]{2,10}-\\d+");
 
     private final RestClient restClient;
@@ -152,6 +155,7 @@ public class JiraAdapter implements TrackerPort {
                 .body(body)
                 .retrieve()
                 .toBodilessEntity();
+        LOGGER.info("Linked MR to Jira work item: key={}, mrUrl={}", workItemKey, mrUrl);
     }
 
     @Override
@@ -173,6 +177,7 @@ public class JiraAdapter implements TrackerPort {
                             .body(payload)
                             .retrieve()
                             .toBodilessEntity();
+                    LOGGER.info("Transitioned Jira work item: key={}, status={}", workItemKey, targetStatus);
                     return;
                 }
             }

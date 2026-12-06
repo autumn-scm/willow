@@ -17,6 +17,8 @@ import com.willow.domain.port.out.ScmPort;
 import com.willow.domain.service.DeterministicLogParser;
 import com.willow.domain.service.DeterministicLogParser.FailureCategory;
 import com.willow.domain.service.DeterministicLogParser.Result;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -30,6 +32,7 @@ import java.util.Objects;
 @ConditionalOnMissingBean(name = "pipelineFixHandler")
 public class PipelineFixService implements WebhookTaskHandler {
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(PipelineFixService.class);
     private static final int MAX_EXTRACTED_LOG_LENGTH = 3_999;
 
     private final ScmPort scmPort;
@@ -94,6 +97,8 @@ public class PipelineFixService implements WebhookTaskHandler {
         RepositoryContext context = rulesLoader.load(task.projectId());
         RepositoryRules rules = context.rules();
         if (!rules.enabledUseCases().pipelineFix()) {
+            LOGGER.info("Pipeline fix skipped (disabled in repository rules): projectId={}, mr=!{}, pipeline={}",
+                    task.projectId(), mrIid, pipelineId);
             return RunStatus.SKIPPED;
         }
         MergeRequestDetails mr = scmPort.getMergeRequest(task.projectId(), mrIid);
@@ -128,9 +133,12 @@ public class PipelineFixService implements WebhookTaskHandler {
         String autoFixLabel = botIdentity.label("auto-fix-ci");
         boolean eligibleLabel = mr.labels().stream()
                 .anyMatch(label -> autoFixLabel.equalsIgnoreCase(label));
-        if ((eligibleBranch || eligibleLabel)
+        boolean autoFixTriggered = (eligibleBranch || eligibleLabel)
                 && attemptPort.countAttempts(task.projectId(), mrIid) < maxFixAttempts
-                && (category == FailureCategory.COMPILATION_ERROR || category == FailureCategory.TEST_FAILURE)) {
+                && (category == FailureCategory.COMPILATION_ERROR || category == FailureCategory.TEST_FAILURE);
+        LOGGER.info("Pipeline failure summarized: projectId={}, mr=!{}, pipeline={}, failedJobs={}, category={}, autoFixTriggered={}",
+                task.projectId(), mrIid, pipelineId, failedJobIds.size(), category, autoFixTriggered);
+        if (autoFixTriggered) {
             return fixerService.fixPipelineFailure(task.projectId(), mrIid, extractedLogs);
         }
         return RunStatus.COMPLETED;
