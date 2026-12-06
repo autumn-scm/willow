@@ -15,12 +15,16 @@ spring:
         enabled: true
 
 willow:
+    identity:
+        name: ${WILLOW_BOT_NAME:Willow}
+    fixer:
+        max-context-files: ${WILLOW_FIXER_MAX_CONTEXT_FILES:8}
     security:
         gitlab-webhook-secret: ${GITLAB_WEBHOOK_SECRET:}
         gitlab-webhook-signing-token: ${GITLAB_WEBHOOK_SIGNING_TOKEN:}
         jira-webhook-secret: ${JIRA_WEBHOOK_SECRET:}
         temp-workspace-root: ${WILLOW_TEMP_DIR:/tmp/willow-workspaces}
-        bot-username: ${GITLAB_BOT_USERNAME:willow-bot}
+        bot-username: ${GITLAB_BOT_USERNAME:}
     gitlab:
         base-url: ${GITLAB_BASE_URL:https://gitlab.com/api/v4}
         private-token: ${GITLAB_PRIVATE_TOKEN:}

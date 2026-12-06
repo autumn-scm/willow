@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
+import com.willow.application.service.BotIdentity;
 import com.willow.application.service.PromptInput;
 import com.willow.application.service.PromptPipeline;
 import com.willow.application.service.RulesLoaderService;
@@ -32,22 +33,23 @@ public class TriageService implements WebhookTaskHandler {
     private static final String TEAM_PREFIX = "team::";
     private static final String TYPE_PREFIX = "type::";
     private static final String PRIORITY_PREFIX = "priority::";
-    private static final String READY_LABEL = "willow::ready";
-
     private final ScmPort scmPort;
     private final RulesLoaderService rulesLoader;
     private final PromptPipeline promptPipeline;
     private final ObjectMapper objectMapper;
+    private final BotIdentity botIdentity;
 
     public TriageService(
             ScmPort scmPort,
             RulesLoaderService rulesLoader,
             PromptPipeline promptPipeline,
-            ObjectMapper objectMapper) {
+            ObjectMapper objectMapper,
+            BotIdentity botIdentity) {
         this.scmPort = Objects.requireNonNull(scmPort, "scmPort must not be null");
         this.rulesLoader = Objects.requireNonNull(rulesLoader, "rulesLoader must not be null");
         this.promptPipeline = Objects.requireNonNull(promptPipeline, "promptPipeline must not be null");
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
+        this.botIdentity = Objects.requireNonNull(botIdentity, "botIdentity must not be null");
     }
 
     @Override
@@ -215,8 +217,9 @@ public class TriageService implements WebhookTaskHandler {
                 """.formatted(acceptanceCriteriaHeading);
     }
 
-    private static String acceptanceCriteriaComment(String heading, List<String> criteria) {
-        StringBuilder comment = new StringBuilder("Willow drafted acceptance criteria for human review:\n\n")
+    private String acceptanceCriteriaComment(String heading, List<String> criteria) {
+        StringBuilder comment = new StringBuilder(botIdentity.name())
+                .append(" drafted acceptance criteria for human review:\n\n")
                 .append(heading)
                 .append('\n');
         for (String criterion : criteria) {
@@ -224,7 +227,7 @@ public class TriageService implements WebhookTaskHandler {
         }
         return comment.append("\nPlease review and copy or edit these criteria in the issue description. "
                 + "After confirming them, add the `")
-                .append(READY_LABEL)
+                .append(botIdentity.label("ready"))
                 .append("` label to authorize automated fixing.")
                 .toString();
     }

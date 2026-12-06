@@ -16,13 +16,30 @@ For local development, `application.yml` imports `.env` from the working directo
 Start Willow from the repository root and use unquoted `KEY=value` entries; the file
 is parsed as Java properties, where quotes are otherwise part of the value.
 
+The workflow identity is configurable with `WILLOW_BOT_NAME` (default `Willow`).
+Its lowercase slug controls generated labels, branch prefixes, and comment markers;
+for example, `Team Helper` uses `team-helper::ready` and
+`team-helper/issue-<iid>-<timestamp>`. Renaming changes these identifiers; existing
+labels, branches, and markers are not treated as aliases. Set `GITLAB_BOT_USERNAME`
+to the exact GitLab-generated service-account username if comment-fix requests use
+GitLab's generated mention (for example, `@project_1_bot_...`). Without it, comment
+fixing still accepts a mention of the configured identity slug, such as
+`@team-helper`. Configuring the username also filters webhooks authored by that bot.
+
+Issue-fix context lookup is limited by `WILLOW_FIXER_MAX_CONTEXT_FILES` (default
+`8`). Set it to `0` to disable retrieving referenced repository files; the issue
+description, acceptance criteria, and repository guidelines are still provided.
+Comment fixes are committed to a separate bot branch and proposed through a merge
+request targeting the original MR's source branch; the bot no longer writes directly
+to that branch.
+
 The model routes and token prices are configured in `src/main/resources/application.yml`.
 `LLM_GATEWAY_URL` and `LLM_GATEWAY_API_KEY` configure the OpenAI-compatible provider;
 `OLLAMA_BASE_URL` configures Ollama. Each route's token prices are configured directly in EUR.
 
 ## Repository triage and review rules
 
-Repositories can define their Willow rules in `.autumn/rules.yaml` on the default
+Repositories can define their workflow rules in `.autumn/rules.yaml` on the default
 branch. See [docs/rules.md](docs/rules.md) for the issue triage rules and examples.
 
 ## Test issue triage with a local LLM
@@ -58,7 +75,7 @@ branch. See [docs/rules.md](docs/rules.md) for the issue triage rules and exampl
    Set the GitLab webhook **Signing token** to the same value as
    `GITLAB_WEBHOOK_SIGNING_TOKEN` in `.env`, then save the webhook.
 
-5. Create or edit a test issue. Willow receives the webhook, fetches the issue
+5. Create or edit a test issue. The service receives the webhook, fetches the issue
    from the GitLab API, and runs deterministic triage rules first. If no rule
    supplies a team, it calls the configured local triage model. Check the issue
-   labels, any acceptance-criteria review comment, and Willow's console logs.
+   labels, any acceptance-criteria review comment, and the application logs.

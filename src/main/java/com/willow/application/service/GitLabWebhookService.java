@@ -26,30 +26,41 @@ import java.util.stream.Collectors;
 public class GitLabWebhookService implements WebhookIngestionUseCase {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(GitLabWebhookService.class);
-    private static final Pattern WILLOW_MENTION =
-            Pattern.compile("(?<![\\w.-])@willow\\b", Pattern.CASE_INSENSITIVE);
 
     private final WebhookDeduplicationPort deduplicationPort;
     private final WebhookTaskDispatchPort dispatchPort;
     private final Map<UseCaseType, WebhookTaskHandler> handlers;
     private final String botUsername;
+    private final BotIdentity botIdentity;
+    private final Pattern botMention;
 
     public GitLabWebhookService(
             WebhookDeduplicationPort deduplicationPort,
             WebhookTaskDispatchPort dispatchPort,
             List<WebhookTaskHandler> handlers,
-            @Value("${willow.security.bot-username:willow-bot}") String botUsername) {
+            BotIdentity botIdentity,
+            @Value("${willow.security.bot-username:}") String botUsername) {
         this.deduplicationPort = deduplicationPort;
         this.dispatchPort = dispatchPort;
         this.handlers = handlers.stream().collect(Collectors.toUnmodifiableMap(
                 handler -> handler.useCase(),
                 handler -> handler));
-        this.botUsername = botUsername;
+        this.botIdentity = botIdentity;
+        this.botUsername = botUsername == null ? "" : botUsername.trim().replaceFirst("^@", "");
+        List<String> mentionNames = new ArrayList<>(List.of(botIdentity.slug()));
+        if (!this.botUsername.isBlank()) {
+            mentionNames.add(this.botUsername);
+        }
+        String alternatives = mentionNames.stream().distinct()
+                .map(Pattern::quote)
+                .collect(Collectors.joining("|"));
+        this.botMention = Pattern.compile("(?<![\\w.-])@(?:" + alternatives + ")(?![\\w.-])",
+                Pattern.CASE_INSENSITIVE);
     }
 
     @Override
     public WebhookIngestionResult ingest(GitLabWebhookEvent event) {
-        if (event.username() != null && botUsername.equals(event.username())) {
+        if (!botUsername.isBlank() && botUsername.equals(event.username())) {
             return WebhookIngestionResult.IGNORED;
         }
 
@@ -138,9 +149,10 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
                     Map.of("action", action)), null));
         }
 
-        boolean readyLabelAdded = event.labels().contains("willow::ready")
+        String readyLabel = botIdentity.label("ready");
+        boolean readyLabelAdded = containsLabel(event.labels(), readyLabel)
                 && ("open".equals(action)
-                || (event.labelsChangePresent() && !event.previousLabels().contains("willow::ready")));
+                || (event.labelsChangePresent() && !containsLabel(event.previousLabels(), readyLabel)));
         if (readyLabelAdded) {
             tasks.add(new RoutedTask(task(UseCaseType.ISSUE_FIX, event.projectId(), "ISSUE", issueIid, lockKey,
                     Map.of("action", action)),
@@ -177,7 +189,7 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
         if (!"MergeRequest".equals(event.noteableType())
                 || (action != null && !"create".equals(action))
                 || note == null
-                || !WILLOW_MENTION.matcher(note).find()
+                || !botMention.matcher(note).find()
                 || mrIid == null) {
             return List.of();
         }
@@ -197,7 +209,7 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
         if (!"failed".equals(event.pipelineStatus()) || mrIid == null || pipelineId == null) {
             return List.of();
         }
-        return List.of(new RoutedTask(task(UseCaseType.PIPELINE_FIX, event.projectId(), "PIPELINE", pipelineId,
+        return List.of(new RoutedTask(task(UseCaseType.PIPELINE_FIX, event.projectId(), "PIPELINE", mrIid,
                 "gitlab:" + event.projectId() + ":mr:" + mrIid,
                 Map.of("mergeRequestIid", mrIid, "pipelineId", pipelineId)), null));
     }
@@ -214,6 +226,10 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
 
     private static String valueOrEmpty(String value) {
         return value == null ? "" : value;
+    }
+
+    private static boolean containsLabel(List<String> labels, String candidate) {
+        return labels.stream().anyMatch(label -> candidate.equalsIgnoreCase(label));
     }
 
     private static String sha256(String body) {

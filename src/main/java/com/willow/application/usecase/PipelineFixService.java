@@ -1,0 +1,185 @@
+package com.willow.application.usecase;
+
+import com.willow.application.port.out.PipelineFixAttemptPort;
+import com.willow.application.rules.RepositoryContext;
+import com.willow.application.rules.RepositoryRules;
+import com.willow.application.service.BotIdentity;
+import com.willow.application.service.PromptInput;
+import com.willow.application.service.PromptPipeline;
+import com.willow.application.service.RulesLoaderService;
+import com.willow.application.service.WebhookTask;
+import com.willow.application.service.WebhookTaskHandler;
+import com.willow.domain.model.MergeRequestDetails;
+import com.willow.domain.model.RunStatus;
+import com.willow.domain.model.UseCaseType;
+import com.willow.domain.port.out.ModelResponse;
+import com.willow.domain.port.out.ScmPort;
+import com.willow.domain.service.DeterministicLogParser;
+import com.willow.domain.service.DeterministicLogParser.FailureCategory;
+import com.willow.domain.service.DeterministicLogParser.Result;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.stereotype.Service;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+@Service
+@ConditionalOnMissingBean(name = "pipelineFixHandler")
+public class PipelineFixService implements WebhookTaskHandler {
+
+    private static final int MAX_EXTRACTED_LOG_LENGTH = 3_999;
+
+    private final ScmPort scmPort;
+    private final RulesLoaderService rulesLoader;
+    private final PromptPipeline promptPipeline;
+    private final FixerService fixerService;
+    private final PipelineFixAttemptPort attemptPort;
+    private final DeterministicLogParser logParser;
+    private final int maxFixAttempts;
+    private final BotIdentity botIdentity;
+
+    @Autowired
+    public PipelineFixService(ScmPort scmPort,
+                              RulesLoaderService rulesLoader,
+                              PromptPipeline promptPipeline,
+                              FixerService fixerService,
+                              PipelineFixAttemptPort attemptPort,
+                              BotIdentity botIdentity,
+                              @Value("${willow.budgets.max-pipeline-fix-attempts:2}") int maxFixAttempts) {
+        this(scmPort, rulesLoader, promptPipeline, fixerService, attemptPort,
+                botIdentity, new DeterministicLogParser(), maxFixAttempts);
+    }
+
+    PipelineFixService(ScmPort scmPort,
+                      RulesLoaderService rulesLoader,
+                      PromptPipeline promptPipeline,
+                      FixerService fixerService,
+                      PipelineFixAttemptPort attemptPort,
+                      BotIdentity botIdentity,
+                      DeterministicLogParser logParser,
+                      int maxFixAttempts) {
+        this.scmPort = Objects.requireNonNull(scmPort, "scmPort must not be null");
+        this.rulesLoader = Objects.requireNonNull(rulesLoader, "rulesLoader must not be null");
+        this.promptPipeline = Objects.requireNonNull(promptPipeline, "promptPipeline must not be null");
+        this.fixerService = Objects.requireNonNull(fixerService, "fixerService must not be null");
+        this.attemptPort = Objects.requireNonNull(attemptPort, "attemptPort must not be null");
+        this.botIdentity = Objects.requireNonNull(botIdentity, "botIdentity must not be null");
+        this.logParser = Objects.requireNonNull(logParser, "logParser must not be null");
+        if (maxFixAttempts < 0) {
+            throw new IllegalArgumentException("maxFixAttempts cannot be negative");
+        }
+        this.maxFixAttempts = maxFixAttempts;
+    }
+
+    @Override
+    public UseCaseType useCase() {
+        return UseCaseType.PIPELINE_FIX;
+    }
+
+    @Override
+    public RunStatus handle(WebhookTask task) {
+        Objects.requireNonNull(task, "task must not be null");
+        if (task.useCase() != UseCaseType.PIPELINE_FIX) {
+            throw new IllegalArgumentException("PipelineFixService cannot handle " + task.useCase());
+        }
+        String mrIid = task.attributes().get("mergeRequestIid");
+        String pipelineId = task.attributes().get("pipelineId");
+        if (mrIid == null || mrIid.isBlank() || pipelineId == null || pipelineId.isBlank()) {
+            throw new IllegalArgumentException("Pipeline task must include mergeRequestIid and pipelineId");
+        }
+
+        RepositoryContext context = rulesLoader.load(task.projectId());
+        RepositoryRules rules = context.rules();
+        if (!rules.enabledUseCases().pipelineFix()) {
+            return RunStatus.SKIPPED;
+        }
+        MergeRequestDetails mr = scmPort.getMergeRequest(task.projectId(), mrIid);
+        List<String> failedJobIds = scmPort.getFailedJobIdsForPipeline(task.projectId(), pipelineId);
+        List<Result> failures = new ArrayList<>();
+        for (String jobId : failedJobIds) {
+            failures.add(logParser.parse(scmPort.getPipelineJobLog(task.projectId(), jobId)));
+        }
+        FailureCategory category = primaryCategory(failures);
+        String extractedLogs = combineSummaries(failures);
+
+        ModelResponse response = promptPipeline.complete(new PromptInput(
+                UseCaseType.PIPELINE_FIX,
+                "Summarize the root cause of this GitLab pipeline failure concisely. "
+                        + "Use only the deterministic failure excerpts provided; do not infer missing details.",
+                "gitlab_pipeline_failure",
+                summaryPromptContent(mr.title(), pipelineId, extractedLogs),
+                task.projectId(),
+                "",
+                false,
+                512,
+                0.1,
+                "pipeline-summary"));
+        if (response.content() == null || response.content().isBlank()) {
+            throw new IllegalArgumentException("Pipeline summary model returned an empty response");
+        }
+        scmPort.postMergeRequestComment(task.projectId(), mrIid,
+                "### " + botIdentity.name() + " pipeline failure summary\n\n" + response.content().trim());
+
+        boolean eligibleBranch = mr.sourceBranch() != null
+                && mr.sourceBranch().startsWith(botIdentity.slug() + "/");
+        String autoFixLabel = botIdentity.label("auto-fix-ci");
+        boolean eligibleLabel = mr.labels().stream()
+                .anyMatch(label -> autoFixLabel.equalsIgnoreCase(label));
+        if ((eligibleBranch || eligibleLabel)
+                && attemptPort.countAttempts(task.projectId(), mrIid) < maxFixAttempts
+                && (category == FailureCategory.COMPILATION_ERROR || category == FailureCategory.TEST_FAILURE)) {
+            return fixerService.fixPipelineFailure(task.projectId(), mrIid, extractedLogs);
+        }
+        return RunStatus.COMPLETED;
+    }
+
+    private static FailureCategory primaryCategory(List<Result> results) {
+        if (results.stream().anyMatch(result -> result.category() == FailureCategory.COMPILATION_ERROR)) {
+            return FailureCategory.COMPILATION_ERROR;
+        }
+        if (results.stream().anyMatch(result -> result.category() == FailureCategory.TEST_FAILURE)) {
+            return FailureCategory.TEST_FAILURE;
+        }
+        if (results.stream().anyMatch(result -> result.category() == FailureCategory.OTHER_FAILURE)) {
+            return FailureCategory.OTHER_FAILURE;
+        }
+        return FailureCategory.NONE;
+    }
+
+    private static String combineSummaries(List<Result> results) {
+        if (results.isEmpty()) {
+            return "Failure category: NONE\nGitLab reported failed jobs but returned no failed job identifiers.";
+        }
+        StringBuilder summary = new StringBuilder();
+        for (Result result : results) {
+            String next = "\n" + result.summary();
+            if (summary.length() + next.length() >= MAX_EXTRACTED_LOG_LENGTH) {
+                int remaining = MAX_EXTRACTED_LOG_LENGTH - summary.length();
+                if (remaining > 0) {
+                    summary.append(next, 0, remaining);
+                }
+                break;
+            }
+            summary.append(next);
+        }
+        return summary.toString().strip();
+    }
+
+    private static String summaryPromptContent(String title, String pipelineId, String extractedLogs) {
+        String header = "Merge request: " + bounded(valueOrEmpty(title), 256)
+                + "\nPipeline: " + bounded(pipelineId, 128) + "\n";
+        int remaining = Math.max(0, MAX_EXTRACTED_LOG_LENGTH - header.length());
+        return header + extractedLogs.substring(0, Math.min(remaining, extractedLogs.length()));
+    }
+
+    private static String bounded(String value, int maximumLength) {
+        return value.length() <= maximumLength ? value : value.substring(0, maximumLength);
+    }
+
+    private static String valueOrEmpty(String value) {
+        return value == null ? "" : value;
+    }
+}

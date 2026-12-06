@@ -48,6 +48,8 @@ public interface ScmPort {
     MergeRequestDetails createMergeRequest(String projectId, String sourceBranch, String targetBranch,
                                            String title, String description, List<String> labels);
 
+    boolean hasOpenIssueFixMergeRequest(String projectId, String branchPrefix);
+
     String getPipelineJobLog(String projectId, String jobId);
 
     List<String> getFailedJobIdsForPipeline(String projectId, String pipelineId);

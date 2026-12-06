@@ -3,6 +3,7 @@ package com.willow.application.usecase;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
+import com.willow.application.service.BotIdentity;
 import com.willow.application.service.PromptInput;
 import com.willow.application.service.PromptPipeline;
 import com.willow.application.service.RulesLoaderService;
@@ -32,7 +33,8 @@ class TriageServiceTest {
     private final RulesLoaderService rulesLoader = mock(RulesLoaderService.class);
     private final PromptPipeline promptPipeline = mock(PromptPipeline.class);
     private final TriageService service = new TriageService(
-            scmPort, rulesLoader, promptPipeline, new ObjectMapper());
+            scmPort, rulesLoader, promptPipeline, new ObjectMapper(),
+            new BotIdentity("Team Helper"));
 
     @Test
     void matchingDeterministicRuleUpdatesLabelsWithoutCallingModel() {
@@ -94,7 +96,7 @@ class TriageServiceTest {
                 org.mockito.ArgumentMatchers.eq("42"), comment.capture());
         assertThat(comment.getValue())
                 .contains("## Acceptance Criteria", "Exports include all selected records.",
-                        "The file opens successfully.", "willow::ready")
+                        "The file opens successfully.", "team-helper::ready")
                 .contains("human review");
 
         ArgumentCaptor<PromptInput> prompt = ArgumentCaptor.forClass(PromptInput.class);

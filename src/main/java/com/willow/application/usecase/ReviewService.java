@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
+import com.willow.application.service.BotIdentity;
 import com.willow.application.service.PromptInput;
 import com.willow.application.service.PromptPipeline;
 import com.willow.application.service.RulesLoaderService;
@@ -36,8 +37,6 @@ import java.util.regex.Pattern;
 @ConditionalOnMissingBean(name = "reviewHandler")
 public class ReviewService implements WebhookTaskHandler {
 
-    private static final String SUMMARY_MARKER = "<!-- willow-summary -->";
-
     private final ScmPort scmPort;
     private final TrackerPort trackerPort;
     private final RulesLoaderService rulesLoader;
@@ -45,15 +44,17 @@ public class ReviewService implements WebhookTaskHandler {
     private final RiskScorer riskScorer;
     private final ConventionChecker conventionChecker;
     private final ObjectMapper objectMapper;
+    private final BotIdentity botIdentity;
 
     @Autowired
     public ReviewService(ScmPort scmPort,
                          TrackerPort trackerPort,
                          RulesLoaderService rulesLoader,
                          PromptPipeline promptPipeline,
-                         ObjectMapper objectMapper) {
+                         ObjectMapper objectMapper,
+                         BotIdentity botIdentity) {
         this(scmPort, trackerPort, rulesLoader, promptPipeline, new RiskScorer(),
-                new ConventionChecker(), objectMapper);
+                new ConventionChecker(), objectMapper, botIdentity);
     }
 
     public ReviewService(ScmPort scmPort,
@@ -62,7 +63,8 @@ public class ReviewService implements WebhookTaskHandler {
                          PromptPipeline promptPipeline,
                          RiskScorer riskScorer,
                          ConventionChecker conventionChecker,
-                         ObjectMapper objectMapper) {
+                         ObjectMapper objectMapper,
+                         BotIdentity botIdentity) {
         this.scmPort = Objects.requireNonNull(scmPort, "scmPort must not be null");
         this.trackerPort = Objects.requireNonNull(trackerPort, "trackerPort must not be null");
         this.rulesLoader = Objects.requireNonNull(rulesLoader, "rulesLoader must not be null");
@@ -70,6 +72,7 @@ public class ReviewService implements WebhookTaskHandler {
         this.riskScorer = Objects.requireNonNull(riskScorer, "riskScorer must not be null");
         this.conventionChecker = Objects.requireNonNull(conventionChecker, "conventionChecker must not be null");
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
+        this.botIdentity = Objects.requireNonNull(botIdentity, "botIdentity must not be null");
     }
 
     @Override
@@ -127,7 +130,7 @@ public class ReviewService implements WebhookTaskHandler {
             scmPort.postInlineDiffComment(task.projectId(), task.targetIid(),
                     mr.headSha(), mr.baseSha(), startSha(mr),
                     violation.filePath(), violation.newLine(),
-                    "Willow convention violation: `" + violation.pattern() + "`\n\n"
+                    botIdentity.name() + " convention violation: `" + violation.pattern() + "`\n\n"
                             + violation.reason());
         }
 
@@ -188,7 +191,8 @@ public class ReviewService implements WebhookTaskHandler {
                                      RepositoryContext context,
                                      String acceptanceCriteria) {
         String description = valueOrEmpty(mr.description());
-        if (!description.isBlank() && description.contains(SUMMARY_MARKER)) {
+        String summaryMarker = botIdentity.marker("summary");
+        if (!description.isBlank() && description.contains(summaryMarker)) {
             return;
         }
         ModelResponse response = promptPipeline.complete(new PromptInput(
@@ -208,7 +212,8 @@ public class ReviewService implements WebhookTaskHandler {
             throw new IllegalArgumentException("Summary model returned an empty response");
         }
         String separator = description.isBlank() ? "" : "\n\n";
-        String newDescription = description + separator + summary + "\n\n" + SUMMARY_MARKER;
+        String newDescription = description + separator + summary + "\n\n"
+                + botIdentity.marker("summary");
         scmPort.updateMergeRequest(task.projectId(), task.targetIid(), newDescription, List.of(), List.of());
     }
 

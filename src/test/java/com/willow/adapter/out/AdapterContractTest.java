@@ -33,6 +33,7 @@ class AdapterContractTest {
     private String baseUrl;
     private final List<CapturedRequest> requests = new CopyOnWriteArrayList<>();
     private final ObjectMapper objectMapper = new ObjectMapper();
+    private boolean paginateMergeRequestList;
 
     @BeforeEach
     void startHttpServer() throws IOException {
@@ -50,6 +51,9 @@ class AdapterContractTest {
             byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type",
                     path.endsWith("/trace") ? "text/plain" : "application/json");
+            if (paginateMergeRequestList && path.endsWith("page=1")) {
+                exchange.getResponseHeaders().set("X-Next-Page", "2");
+            }
             exchange.sendResponseHeaders(200, bytes.length);
             exchange.getResponseBody().write(bytes);
             exchange.close();
@@ -82,6 +86,7 @@ class AdapterContractTest {
         assertThat(adapter.getFileContent("group/project", "src/Main.java", "main"))
                 .contains("class Main {}");
         assertThat(adapter.getDefaultBranch("group/project")).isEqualTo("main");
+        assertThat(adapter.hasOpenIssueFixMergeRequest("group/project", "willow/issue-4-")).isTrue();
         adapter.createBranch("group/project", "willow/fix", "main");
         assertThat(adapter.commitChanges("group/project", "willow/fix", "fix",
                 List.of(new FileChange("src/Main.java", FileChange.Action.UPDATE, "class Main {}"))))
@@ -123,6 +128,19 @@ class AdapterContractTest {
 
         assertThat(request("GET", "/api/v4/projects/group%2Fproject/issues/4").privateToken())
                 .isEqualTo("quoted-token");
+    }
+
+    @Test
+    void issueFixMergeRequestLookupFollowsGitLabPagination() {
+        paginateMergeRequestList = true;
+        GitLabAdapter adapter = new GitLabAdapter(baseUrl + "/api/v4", "test-token");
+
+        assertThat(adapter.hasOpenIssueFixMergeRequest("group/project", "willow/issue-4-")).isTrue();
+
+        assertThat(request("GET", "/api/v4/projects/group%2Fproject/merge_requests?state=opened&per_page=100&page=1"))
+                .isNotNull();
+        assertThat(request("GET", "/api/v4/projects/group%2Fproject/merge_requests?state=opened&per_page=100&page=2"))
+                .isNotNull();
     }
 
     @Test
@@ -259,6 +277,16 @@ class AdapterContractTest {
         }
         if (path.endsWith("/merge_requests/9") && method.equals("GET")) {
             return mergeRequestJson();
+        }
+        if (path.endsWith("/merge_requests?state=opened&per_page=100&page=1")
+                && paginateMergeRequestList) {
+            return "[]";
+        }
+        if (path.endsWith("/merge_requests?state=opened&per_page=100&page=2")) {
+            return "[{\"state\":\"opened\",\"source_branch\":\"willow/issue-4-abc\"}]";
+        }
+        if (path.endsWith("/merge_requests?state=opened&per_page=100&page=1")) {
+            return "[{\"state\":\"opened\",\"source_branch\":\"willow/issue-4-abc\"}]";
         }
         if (path.endsWith("/merge_requests") && method.equals("POST")) return "{\"iid\":9}";
         if (path.endsWith("/merge_requests/9/diffs")) {

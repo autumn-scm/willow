@@ -177,7 +177,8 @@ class WebhookIntakeTest {
         assertThat(pipelineTask.lockKey()).isEqualTo("gitlab:31:mr:12");
         assertThat(noteTask.attributes()).containsEntry("discussionId", "discussion-1");
         assertThat(pipelineTask.targetType()).isEqualTo("PIPELINE");
-        assertThat(pipelineTask.targetIid()).isEqualTo("700");
+        assertThat(pipelineTask.targetIid()).isEqualTo("12");
+        assertThat(pipelineTask.attributes()).containsEntry("pipelineId", "700");
 
         assertThat(postWebhook("test-webhook-secret", "Note Hook", "note-retry", notePayload)
                 .getStatusCode().value()).isEqualTo(200);

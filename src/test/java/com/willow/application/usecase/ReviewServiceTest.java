@@ -3,6 +3,7 @@ package com.willow.application.usecase;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
+import com.willow.application.service.BotIdentity;
 import com.willow.application.service.PromptInput;
 import com.willow.application.service.PromptPipeline;
 import com.willow.application.service.RulesLoaderService;
@@ -35,7 +36,8 @@ class ReviewServiceTest {
     private final RulesLoaderService rulesLoader = mock(RulesLoaderService.class);
     private final PromptPipeline promptPipeline = mock(PromptPipeline.class);
     private final ReviewService service = new ReviewService(
-            scmPort, trackerPort, rulesLoader, promptPipeline, new ObjectMapper());
+            scmPort, trackerPort, rulesLoader, promptPipeline, new ObjectMapper(),
+            new BotIdentity("Team Helper"));
 
     @Test
     void draftMergeRequestIsSkippedWithoutReviewCalls() {
@@ -82,7 +84,7 @@ class ReviewServiceTest {
                 org.mockito.ArgumentMatchers.contains("sun.misc.Unsafe"));
         ArgumentCaptor<PromptInput> prompts = ArgumentCaptor.forClass(PromptInput.class);
         verify(promptPipeline, times(2)).complete(prompts.capture());
-        assertThat(prompts.getAllValues()).extracting(PromptInput::modelRoute)
+        assertThat(prompts.getAllValues().stream().map(prompt -> prompt.modelRoute()).toList())
                 .containsExactly("summary", "review-standard");
     }
 
@@ -111,7 +113,7 @@ class ReviewServiceTest {
     @Test
     void summaryMarkerPreventsSecondSummaryButAllowsAiReview() {
         MergeRequestDetails mr = new MergeRequestDetails(
-                "id", "7", "project", "Fix imports", "Text\n\n<!-- willow-summary -->",
+                "id", "7", "project", "Fix imports", "Text\n\n<!-- team-helper-summary -->",
                 "feature", "main", "head", "base", "start", false,
                 "author", List.of(), "opened", "url");
         when(scmPort.getMergeRequest("project", "7")).thenReturn(mr);
@@ -146,7 +148,7 @@ class ReviewServiceTest {
     @Test
     void ignoresAiFindingsOutsideTheMergeRequestDiffPosition() {
         MergeRequestDetails mr = new MergeRequestDetails(
-                "id", "7", "project", "Fix", "<!-- willow-summary -->",
+                "id", "7", "project", "Fix", "<!-- team-helper-summary -->",
                 "feature", "main", "head", "base", false, "author", List.of(), "opened", "url");
         when(scmPort.getMergeRequest("project", "7")).thenReturn(mr);
         DiffFile diff = new DiffFile("src/App.java", "src/App.java", false, false, false,

@@ -12,6 +12,7 @@ import com.willow.domain.port.out.ScmPort;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
@@ -337,6 +338,49 @@ public class GitLabAdapter implements ScmPort {
                         .uri(endpoint("/projects/" + encodeProject(projectId) + "/merge_requests")), body);
         String iid = text(n, "iid");
         return getMergeRequest(projectId, iid);
+    }
+
+    @Override
+    public boolean hasOpenIssueFixMergeRequest(String projectId, String branchPrefix) {
+        if (branchPrefix == null || branchPrefix.isBlank()) {
+            throw new IllegalArgumentException("Issue-fix branch prefix must not be blank");
+        }
+        int page = 1;
+        while (true) {
+            ResponseEntity<String> response = restClient.get()
+                    .uri(endpoint("/projects/" + encodeProject(projectId)
+                            + "/merge_requests?state=opened&per_page=100&page=" + page))
+                    .retrieve()
+                    .toEntity(String.class);
+            JsonNode array;
+            try {
+                array = objectMapper.readTree(response.getBody() == null ? "[]" : response.getBody());
+            } catch (Exception exception) {
+                throw new IllegalStateException("Invalid GitLab merge request list response", exception);
+            }
+            if (array.isArray() && containsOpenIssueBranch(array, branchPrefix)) {
+                return true;
+            }
+            String nextPage = response.getHeaders().getFirst("X-Next-Page");
+            if (nextPage == null || nextPage.isBlank()) {
+                return false;
+            }
+            try {
+                page = Integer.parseInt(nextPage);
+            } catch (NumberFormatException exception) {
+                throw new IllegalStateException("GitLab returned an invalid merge request page", exception);
+            }
+        }
+    }
+
+    private static boolean containsOpenIssueBranch(JsonNode mergeRequests, String branchPrefix) {
+        for (JsonNode mergeRequest : mergeRequests) {
+            if ("opened".equals(mergeRequest.path("state").asText())
+                    && mergeRequest.path("source_branch").asText().startsWith(branchPrefix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override

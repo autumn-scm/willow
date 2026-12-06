@@ -1,0 +1,451 @@
+package com.willow.application.usecase;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.willow.application.rules.RepositoryContext;
+import com.willow.application.rules.RepositoryRules;
+import com.willow.application.service.GuardrailsService;
+import com.willow.application.service.BotIdentity;
+import com.willow.application.service.PromptInput;
+import com.willow.application.service.PromptPipeline;
+import com.willow.application.service.RulesLoaderService;
+import com.willow.application.service.WebhookTask;
+import com.willow.domain.model.DiffFile;
+import com.willow.domain.model.DiscussionThread;
+import com.willow.domain.model.FileChange;
+import com.willow.domain.model.IssueDetails;
+import com.willow.domain.model.MergeRequestDetails;
+import com.willow.domain.model.RunStatus;
+import com.willow.domain.model.UseCaseType;
+import com.willow.domain.port.out.ModelResponse;
+import com.willow.domain.port.out.ScmPort;
+import com.willow.domain.service.ConventionChecker;
+import com.willow.domain.service.RiskScorer;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.time.Clock;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+@Service
+public class FixerService {
+
+    private static final String PATCH_RESPONSE_CONTRACT = """
+            Return only one JSON object with a non-empty "changes" array, "commitMessage", and either
+            "mrSummary" or "explanation". Each change has "filePath", "action", and "content".
+            The action must be exactly CREATE, UPDATE, or DELETE. Use UPDATE to modify an existing file;
+            do not use MODIFY. CREATE and UPDATE require string content; DELETE may omit content.
+            Do not return markdown fences or explanatory prose outside the JSON object.
+            """.strip();
+    private static final Pattern FILE_REFERENCE = Pattern.compile(
+            "(?<![\\w./-])(?:[\\w.-]+/)*[\\w.-]+\\.(?:java|kt|kts|xml|yml|yaml|properties|py|js|ts|go|rs)(?![\\w.-])",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern DECLARED_TYPE = Pattern.compile(
+            "\\b(?:class|interface|record|enum)\\s+([A-Z][A-Za-z0-9_]*)");
+    private static final Pattern REFERENCED_TYPE = Pattern.compile(
+            "`([A-Z][A-Za-z0-9_$]*)`|\\b([A-Z][A-Za-z0-9_$]*(?:Service|Controller|Repository|Adapter|"
+                    + "Client|Manager|Handler|Factory|Builder|Parser|Config|Configuration|Validator|"
+                    + "Resolver|Provider|Model|Entity|Dto|DTO))\\b");
+    private static final DateTimeFormatter BRANCH_TIMESTAMP = DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
+            .withZone(ZoneOffset.UTC);
+
+    private final ScmPort scmPort;
+    private final RulesLoaderService rulesLoader;
+    private final PromptPipeline promptPipeline;
+    private final GuardrailsService guardrails;
+    private final ObjectMapper objectMapper;
+    private final Clock clock;
+    private final BotIdentity botIdentity;
+    private final int maxContextFiles;
+    private final ConventionChecker conventionChecker = new ConventionChecker();
+
+    @Autowired
+    public FixerService(ScmPort scmPort,
+                        RulesLoaderService rulesLoader,
+                        PromptPipeline promptPipeline,
+                        GuardrailsService guardrails,
+                        ObjectMapper objectMapper,
+                        BotIdentity botIdentity,
+                        @Value("${willow.fixer.max-context-files:8}") int maxContextFiles) {
+        this(scmPort, rulesLoader, promptPipeline, guardrails, objectMapper,
+                botIdentity, maxContextFiles, Clock.systemUTC());
+    }
+
+    FixerService(ScmPort scmPort,
+                 RulesLoaderService rulesLoader,
+                 PromptPipeline promptPipeline,
+                 GuardrailsService guardrails,
+                 ObjectMapper objectMapper,
+                 BotIdentity botIdentity,
+                 int maxContextFiles,
+                 Clock clock) {
+        this.scmPort = Objects.requireNonNull(scmPort, "scmPort must not be null");
+        this.rulesLoader = Objects.requireNonNull(rulesLoader, "rulesLoader must not be null");
+        this.promptPipeline = Objects.requireNonNull(promptPipeline, "promptPipeline must not be null");
+        this.guardrails = Objects.requireNonNull(guardrails, "guardrails must not be null");
+        this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
+        this.botIdentity = Objects.requireNonNull(botIdentity, "botIdentity must not be null");
+        if (maxContextFiles < 0) {
+            throw new IllegalArgumentException("maxContextFiles cannot be negative");
+        }
+        this.maxContextFiles = maxContextFiles;
+        this.clock = Objects.requireNonNull(clock, "clock must not be null");
+    }
+
+    public RunStatus fixIssue(WebhookTask task) {
+        requireUseCase(task, UseCaseType.ISSUE_FIX);
+        IssueDetails issue = scmPort.getIssue(task.projectId(), task.targetIid());
+        RepositoryContext context = rulesLoader.load(task.projectId());
+        RepositoryRules rules = context.rules();
+        if (!rules.enabledUseCases().issueFix()) {
+            return RunStatus.SKIPPED;
+        }
+        String readyLabel = botIdentity.label("ready");
+        if (issue.labels().stream().noneMatch(label -> readyLabel.equalsIgnoreCase(label))
+                || "closed".equalsIgnoreCase(valueOrEmpty(issue.state()))) {
+            return RunStatus.SKIPPED;
+        }
+        if (scmPort.hasOpenIssueFixMergeRequest(task.projectId(),
+                botIdentity.branch("issue-" + issue.iid() + "-"))) {
+            return RunStatus.SKIPPED;
+        }
+
+        String issueText = valueOrEmpty(issue.title()) + "\n" + valueOrEmpty(issue.description());
+        String acceptanceCriteria = acceptanceCriteria(issue.description(),
+                rules.triage().acceptanceCriteriaHeading());
+        String repositoryFiles = loadRelevantFiles(
+                task.projectId(), context.defaultBranch(), issueText + "\n" + acceptanceCriteria);
+        String forgeContent = "Issue #" + issue.iid() + ": " + valueOrEmpty(issue.title())
+                + "\nDescription:\n" + valueOrEmpty(issue.description())
+                + "\nAcceptance criteria:\n" + acceptanceCriteria
+                + "\nRelevant repository files:\n" + repositoryFiles;
+
+        FixPatch patch = generatePatch(task.projectId(), context, UseCaseType.ISSUE_FIX, "gitlab_issue",
+                "Implement the ready issue and its acceptance criteria. "
+                        + "Return JSON with changes (filePath, action, content), commitMessage, and mrSummary. "
+                        + "Make the smallest complete change; do not claim tests were run.",
+                forgeContent);
+        validatePatch(patch, rules, rules.review().excludedPaths(), task.projectId());
+
+        String branchName = botIdentity.branch("issue-" + issue.iid() + "-"
+                + BRANCH_TIMESTAMP.format(clock.instant()));
+        scmPort.createBranch(task.projectId(), branchName, context.defaultBranch());
+        scmPort.commitChanges(task.projectId(), branchName, patch.commitMessage(), patch.changes());
+        String description = "Closes #" + issue.iid() + "\n\n" + patch.mrSummary();
+        scmPort.createMergeRequest(task.projectId(), branchName, context.defaultBranch(),
+                patch.mrSummary(), description, List.of(botIdentity.label("automated")));
+        scmPort.updateIssueLabels(task.projectId(), issue.iid(),
+                List.of(botIdentity.label("in-review")), List.of(readyLabel));
+        return RunStatus.COMPLETED;
+    }
+
+    public RunStatus fixReviewComment(WebhookTask task) {
+        requireUseCase(task, UseCaseType.COMMENT_FIX);
+        RepositoryContext context = rulesLoader.load(task.projectId());
+        if (!context.rules().enabledUseCases().commentFix()) {
+            return RunStatus.SKIPPED;
+        }
+        MergeRequestDetails mr = scmPort.getMergeRequest(task.projectId(), task.targetIid());
+        String discussionId = task.attributes().get("discussionId");
+        String noteId = task.attributes().get("noteId");
+        List<DiscussionThread> discussion = scmPort.getMergeRequestDiscussions(task.projectId(), task.targetIid())
+                .stream()
+                .filter(thread -> Objects.equals(thread.discussionId(), discussionId))
+                .toList();
+        DiscussionThread request = discussion.stream()
+                .filter(thread -> noteId == null || noteId.isBlank()
+                        || Objects.equals(thread.noteId(), noteId))
+                .findFirst()
+                .orElse(null);
+        if (request == null || request.filePath() == null || request.filePath().isBlank()
+                || mr.sourceBranch() == null || mr.sourceBranch().isBlank()) {
+            return RunStatus.SKIPPED;
+        }
+        Optional<String> currentFile = scmPort.getFileContent(
+                task.projectId(), request.filePath(), mr.sourceBranch());
+        if (currentFile.isEmpty()) {
+            return RunStatus.SKIPPED;
+        }
+
+        StringBuilder history = new StringBuilder("Merge request: ")
+                .append(valueOrEmpty(mr.title())).append('\n');
+        for (DiscussionThread entry : discussion) {
+            history.append(entry.authorUsername() == null ? "unknown" : entry.authorUsername())
+                    .append(": ").append(valueOrEmpty(entry.body())).append('\n');
+        }
+        history.append("\nCurrent file: ").append(request.filePath()).append('\n')
+                .append(currentFile.orElseThrow());
+        FixPatch patch = generatePatch(task.projectId(), context, UseCaseType.COMMENT_FIX,
+                "gitlab_review_discussion",
+                "Address the review discussion using the current file. Return JSON with changes "
+                        + "(filePath, action, content), commitMessage, and explanation. Only change the "
+                        + "file under review; do not claim tests were run.",
+                history.toString());
+        validatePatch(patch, context.rules(), List.of(), task.projectId());
+        if (patch.changes().stream().anyMatch(change -> !request.filePath().equals(change.filePath()))) {
+            throw new IllegalArgumentException("Review-comment fixes may only change the reviewed file");
+        }
+        String noteBranchIdentifier = noteId != null && noteId.matches("[A-Za-z0-9-]+")
+                ? noteId
+                : BRANCH_TIMESTAMP.format(clock.instant());
+        String branchName = botIdentity.branch("comment-fix-" + mr.iid() + "-" + noteBranchIdentifier);
+        scmPort.createBranch(task.projectId(), branchName, mr.sourceBranch());
+        scmPort.commitChanges(task.projectId(), branchName, patch.commitMessage(), patch.changes());
+        String explanation = patch.explanation().isBlank()
+                ? "The requested change was committed to the proposal branch."
+                : patch.explanation();
+        MergeRequestDetails proposal = scmPort.createMergeRequest(
+                task.projectId(),
+                branchName,
+                mr.sourceBranch(),
+                "Review fix for !" + mr.iid(),
+                "Proposed fix for a review discussion on !" + mr.iid() + ".\n\n" + explanation,
+                List.of(botIdentity.label("automated")));
+        String proposalReference = "!" + proposal.iid();
+        if (proposal.webUrl() != null && !proposal.webUrl().isBlank()) {
+            proposalReference += " (" + proposal.webUrl() + ")";
+        }
+        scmPort.replyToDiscussion(task.projectId(), task.targetIid(), discussionId,
+                "Opened proposal MR " + proposalReference + ": " + explanation);
+        return RunStatus.COMPLETED;
+    }
+
+    public RunStatus fixPipelineFailure(String projectId, String mergeRequestIid, String failureTrace) {
+        if (projectId == null || projectId.isBlank() || mergeRequestIid == null || mergeRequestIid.isBlank()) {
+            throw new IllegalArgumentException("Project and merge request identifiers must not be blank");
+        }
+        RepositoryContext context = rulesLoader.load(projectId);
+        MergeRequestDetails mr = scmPort.getMergeRequest(projectId, mergeRequestIid);
+        if (mr.sourceBranch() == null || mr.sourceBranch().isBlank()) {
+            return RunStatus.SKIPPED;
+        }
+        List<DiffFile> diffs = scmPort.getMergeRequestDiffs(projectId, mergeRequestIid);
+        StringBuilder files = new StringBuilder();
+        for (DiffFile diff : diffs) {
+            String path = filePath(diff);
+            if (path == null || path.isBlank()) {
+                continue;
+            }
+            scmPort.getFileContent(projectId, path, mr.sourceBranch()).ifPresent(content ->
+                    files.append("\nFile ").append(path).append(":\n").append(content).append('\n'));
+        }
+        String forgeContent = "Deterministically extracted pipeline failure:\n"
+                + valueOrEmpty(failureTrace) + "\nRelevant merge request files:\n" + files;
+        FixPatch patch = generatePatch(projectId, context, UseCaseType.ISSUE_FIX,
+                "gitlab_pipeline_failure",
+                "Fix the supplied compilation or test failure on the existing merge request branch. "
+                        + "Return JSON with changes (filePath, action, content), commitMessage, and explanation. "
+                        + "Do not claim tests were run.",
+                forgeContent);
+        validatePatch(patch, context.rules(), List.of(), projectId);
+        scmPort.commitChanges(projectId, mr.sourceBranch(), patch.commitMessage(), patch.changes());
+        return RunStatus.COMPLETED;
+    }
+
+    private FixPatch generatePatch(String projectId,
+                                   RepositoryContext context,
+                                   UseCaseType useCase,
+                                   String source,
+                                   String instructions,
+                                   String forgeContent) {
+        ModelResponse response = promptPipeline.complete(new PromptInput(
+                useCase, instructions + "\n\n" + PATCH_RESPONSE_CONTRACT,
+                source, forgeContent, projectId,
+                context.agentsMd(), true, 4_000, 0.1, "fixing"));
+        return parsePatch(response.content());
+    }
+
+    private FixPatch parsePatch(String content) {
+        if (content == null || content.isBlank()) {
+            throw new IllegalArgumentException("Fixing model returned an empty patch");
+        }
+        try {
+            JsonNode root = objectMapper.readTree(content);
+            JsonNode changesNode = root.path("changes");
+            if (!root.isObject() || !changesNode.isArray()) {
+                throw new IllegalArgumentException(
+                        "Fixing model response must include 'changes' as a JSON array");
+            }
+            if (changesNode.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "Fixing model response returned an empty 'changes' array; at least one change is required");
+            }
+            List<FileChange> changes = new ArrayList<>();
+            Set<String> paths = new HashSet<>();
+            for (JsonNode node : changesNode) {
+                String path = textValue(node, "filePath");
+                String action = textValue(node, "action");
+                String fileContent = textValue(node, "content");
+                if (path == null || action == null || !paths.add(path.replace('\\', '/'))) {
+                    throw new IllegalArgumentException("Fixing model returned an invalid or duplicate file change");
+                }
+                FileChange.Action parsedAction;
+                try {
+                    String normalizedAction = action.trim().toUpperCase(Locale.ROOT);
+                    parsedAction = "MODIFY".equals(normalizedAction)
+                            ? FileChange.Action.UPDATE
+                            : FileChange.Action.valueOf(normalizedAction);
+                } catch (IllegalArgumentException exception) {
+                    throw new IllegalArgumentException("Fixing model returned an unsupported file action", exception);
+                }
+                if (parsedAction != FileChange.Action.DELETE && fileContent == null) {
+                    throw new IllegalArgumentException("Create and update changes require file content");
+                }
+                changes.add(new FileChange(path.replace('\\', '/'), parsedAction, fileContent));
+            }
+            String commitMessage = textValue(root, "commitMessage");
+            String mrSummary = textValue(root, "mrSummary");
+            String explanation = textValue(root, "explanation");
+            if (commitMessage == null || commitMessage.isBlank()) {
+                throw new IllegalArgumentException("Fixing model response must include a commitMessage");
+            }
+            String description = mrSummary == null ? "" : mrSummary.trim();
+            if (description.isBlank()) {
+                description = explanation == null ? "" : explanation.trim();
+            }
+            if (description.isBlank()) {
+                description = commitMessage.trim();
+            }
+            return new FixPatch(List.copyOf(changes), commitMessage.trim(), description,
+                    explanation == null ? "" : explanation.trim());
+        } catch (IOException exception) {
+            throw new IllegalArgumentException("Fixing model returned invalid JSON", exception);
+        }
+    }
+
+    private void validatePatch(FixPatch patch,
+                               RepositoryRules rules,
+                               List<String> excludedPaths,
+                               String projectId) {
+        Set<String> normalizedPaths = new LinkedHashSet<>();
+        for (FileChange change : patch.changes()) {
+            String normalized = change.filePath().replace('\\', '/');
+            List<String> pathSegments = List.of(normalized.split("/"));
+            if (normalized.isBlank() || normalized.startsWith("/") || normalized.matches("^[A-Za-z]:.*")
+                    || normalized.chars().anyMatch(Character::isISOControl)
+                    || pathSegments.stream().anyMatch(segment ->
+                    segment.isBlank() || segment.equals(".") || segment.equals(".."))) {
+                throw new IllegalArgumentException("Fixing model returned an unsafe repository path");
+            }
+            if (!normalizedPaths.add(normalized)) {
+                throw new IllegalArgumentException("Fixing model returned duplicate repository paths");
+            }
+            if (!excludedPaths.isEmpty() && RiskScorer.matchesAny(excludedPaths, normalized)) {
+                throw new IllegalArgumentException("Fixing model attempted to modify an excluded path: " + normalized);
+            }
+            if (change.content() == null) {
+                continue;
+            }
+            ensureNoSecrets(change.content(), projectId);
+        }
+        List<ConventionChecker.ForbiddenImport> forbiddenImports = rules.conventions().forbiddenImports()
+                .stream()
+                .map(forbidden -> new ConventionChecker.ForbiddenImport(
+                        forbidden.pattern(), forbidden.reason()))
+                .toList();
+        List<DiffFile> generatedFiles = patch.changes().stream()
+                .filter(change -> change.action() != FileChange.Action.DELETE && change.content() != null)
+                .map(FixerService::asAddedFile)
+                .toList();
+        List<ConventionChecker.Violation> violations = conventionChecker.findViolations(
+                generatedFiles, forbiddenImports);
+        if (!violations.isEmpty()) {
+            ConventionChecker.Violation violation = violations.getFirst();
+            throw new IllegalArgumentException("Generated file violates forbidden import "
+                    + violation.pattern() + ": " + violation.reason());
+        }
+        ensureNoSecrets(patch.commitMessage(), projectId);
+        ensureNoSecrets(patch.mrSummary(), projectId);
+        ensureNoSecrets(patch.explanation(), projectId);
+    }
+
+    private void ensureNoSecrets(String generatedText, String projectId) {
+        if (!guardrails.redact(generatedText, projectId).equals(generatedText)) {
+            throw new IllegalArgumentException("Fixing model generated content that contains a secret or PII");
+        }
+    }
+
+    private String loadRelevantFiles(String projectId, String ref, String sourceText) {
+        Set<String> paths = new LinkedHashSet<>();
+        Matcher fileMatcher = FILE_REFERENCE.matcher(sourceText);
+        while (fileMatcher.find() && paths.size() < maxContextFiles) {
+            paths.add(fileMatcher.group());
+        }
+        Matcher typeMatcher = DECLARED_TYPE.matcher(sourceText);
+        while (typeMatcher.find() && paths.size() < maxContextFiles) {
+            paths.add(typeMatcher.group(1) + ".java");
+        }
+        Matcher referencedTypeMatcher = REFERENCED_TYPE.matcher(sourceText);
+        while (referencedTypeMatcher.find() && paths.size() < maxContextFiles) {
+            String typeName = referencedTypeMatcher.group(1) == null
+                    ? referencedTypeMatcher.group(2) : referencedTypeMatcher.group(1);
+            paths.add(typeName + ".java");
+        }
+        StringBuilder repositoryFilesContent = new StringBuilder();
+        for (String path : paths) {
+            scmPort.getFileContent(projectId, path, ref).ifPresent(file -> repositoryFilesContent.append("\nFile ")
+                    .append(path).append(":\n").append(file).append('\n'));
+        }
+        return repositoryFilesContent.isEmpty() ? "No explicitly referenced repository files were found."
+                : repositoryFilesContent.toString();
+    }
+
+    private static DiffFile asAddedFile(FileChange change) {
+        List<String> lines = change.content().lines().toList();
+        String unifiedDiff = "@@ -0,0 +1," + lines.size() + " @@\n"
+                + lines.stream().map(line -> "+" + line).collect(java.util.stream.Collectors.joining("\n"));
+        return new DiffFile(change.filePath(), change.filePath(), false, false, false,
+                unifiedDiff, lines.size(), 0);
+    }
+
+    private static String acceptanceCriteria(String description, String heading) {
+        if (description == null || heading == null || heading.isBlank()) {
+            return "";
+        }
+        int start = description.toLowerCase(Locale.ROOT).indexOf(heading.toLowerCase(Locale.ROOT));
+        if (start < 0) {
+            return "";
+        }
+        int contentStart = start + heading.length();
+        Matcher nextHeading = Pattern.compile("(?m)^#{1,6}\\s+").matcher(description);
+        if (nextHeading.find(contentStart)) {
+            return description.substring(contentStart, nextHeading.start()).trim();
+        }
+        return description.substring(contentStart).trim();
+    }
+
+    private static String filePath(DiffFile diff) {
+        return diff.newPath() == null || diff.newPath().isBlank() ? diff.oldPath() : diff.newPath();
+    }
+
+    private static String textValue(JsonNode json, String field) {
+        JsonNode value = json.path(field);
+        return value.isTextual() ? value.asText() : null;
+    }
+
+    private static String valueOrEmpty(String value) {
+        return value == null ? "" : value;
+    }
+
+    private static void requireUseCase(WebhookTask task, UseCaseType expected) {
+        Objects.requireNonNull(task, "task must not be null");
+        if (task.useCase() != expected) {
+            throw new IllegalArgumentException("FixerService expected " + expected + " but received " + task.useCase());
+        }
+    }
+
+    private record FixPatch(List<FileChange> changes, String commitMessage, String mrSummary, String explanation) {}
+}
