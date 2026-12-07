@@ -146,6 +146,35 @@ class ReviewServiceTest {
     }
 
     @Test
+    void deduplicatesRepeatedAiFindingsWithinAReviewResponse() {
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr(false));
+        DiffFile diff = new DiffFile("src/App.java", "src/App.java", false, false, false,
+                "@@ -10,1 +10,3 @@\n+class App {}\n+return null;", 2, 0);
+        when(scmPort.getMergeRequestDiffs("project", "7")).thenReturn(List.of(diff));
+        when(rulesLoader.load("project")).thenReturn(context(rulesWithReviewAndDiff(diff)));
+        when(trackerPort.isEnabled()).thenReturn(false);
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
+                new ModelResponse("Summary", "test", "summary", 1, 1, 0, 1),
+                new ModelResponse("""
+                        {"findings":[
+                          {"filePath":"src/App.java","newLine":10,"severity":"BUG",
+                           "confidence":0.99,"comment":"The null check is missing."},
+                          {"filePath":"src/App.java","newLine":11,"severity":"BUG",
+                           "confidence":0.98,"comment":"The null   check is missing."},
+                          {"filePath":"src/App.java","newLine":11,"severity":"BUG",
+                           "confidence":0.97,"comment":"A distinct issue."}
+                        ]}
+                        """, "test", "review", 1, 1, 0, 1));
+
+        assertThat(service.handle(task())).isEqualTo(RunStatus.COMPLETED);
+
+        verify(scmPort).postInlineDiffComment("project", "7", "head", "base", "base",
+                "src/App.java", 10, "The null check is missing.");
+        verify(scmPort).postInlineDiffComment("project", "7", "head", "base", "base",
+                "src/App.java", 11, "A distinct issue.");
+    }
+
+    @Test
     void ignoresAiFindingsOutsideTheMergeRequestDiffPosition() {
         MergeRequestDetails mr = new MergeRequestDetails(
                 "id", "7", "project", "Fix", "<!-- team-helper-summary -->",

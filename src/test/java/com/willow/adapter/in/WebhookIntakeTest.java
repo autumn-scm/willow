@@ -188,6 +188,33 @@ class WebhookIntakeTest {
         assertThat(postWebhook("test-webhook-secret", "Note Hook", "note-email", notePayload.replace(
                         "Please @WILLOW fix this", "Contact contact@willow.be or @willowsmith"))
                 .getStatusCode().value()).isEqualTo(200);
+    }
+
+    @Test
+    void routesBranchPipelineFailuresWithoutAnEmbeddedMergeRequest() throws Exception {
+        String pipelinePayload = """
+                {
+                  "project": {"id": 31},
+                  "user": {"username": "developer"},
+                  "object_attributes": {
+                    "id": 701,
+                    "status": "failed",
+                    "ref": "team-helper/pipeline-fix-12-700"
+                  }
+                }
+                """;
+
+        assertThat(postWebhook("test-webhook-secret", "Pipeline Hook",
+                "branch-pipeline-delivery", pipelinePayload).getStatusCode().value()).isEqualTo(202);
+
+        WebhookTask pipelineTask = handledTasks.poll(3, TimeUnit.SECONDS);
+        assertThat(pipelineTask).isNotNull();
+        assertThat(pipelineTask.useCase()).isEqualTo(UseCaseType.PIPELINE_FIX);
+        assertThat(pipelineTask.targetIid()).isEqualTo("701");
+        assertThat(pipelineTask.attributes())
+                .containsEntry("pipelineId", "701")
+                .containsEntry("pipelineRef", "team-helper/pipeline-fix-12-700")
+                .doesNotContainKey("mergeRequestIid");
         assertThat(handledTasks).isEmpty();
     }
 

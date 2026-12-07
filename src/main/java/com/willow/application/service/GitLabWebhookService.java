@@ -219,12 +219,26 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
     private List<RoutedTask> routePipeline(GitLabWebhookEvent event) {
         String mrIid = event.pipelineMergeRequestIid();
         String pipelineId = event.pipelineId();
-        if (!"failed".equals(event.pipelineStatus()) || mrIid == null || pipelineId == null) {
+        String pipelineRef = event.pipelineRef();
+        if (!"failed".equals(event.pipelineStatus()) || pipelineId == null
+                || (mrIid == null && (pipelineRef == null || pipelineRef.isBlank()))) {
             return List.of();
         }
-        return List.of(new RoutedTask(task(UseCaseType.PIPELINE_FIX, event.projectId(), "PIPELINE", mrIid,
-                "gitlab:" + event.projectId() + ":mr:" + mrIid,
-                Map.of("mergeRequestIid", mrIid, "pipelineId", pipelineId)), null));
+        Map<String, String> attributes = new LinkedHashMap<>();
+        attributes.put("pipelineId", pipelineId);
+        if (mrIid != null) {
+            attributes.put("mergeRequestIid", mrIid);
+        }
+        if (pipelineRef != null && !pipelineRef.isBlank()) {
+            attributes.put("pipelineRef", pipelineRef);
+        }
+        String targetIid = mrIid == null ? pipelineId : mrIid;
+        String lockKey = mrIid == null
+                ? "gitlab:" + event.projectId() + ":pipeline:" + pipelineId
+                : "gitlab:" + event.projectId() + ":mr:" + mrIid;
+        return List.of(new RoutedTask(task(UseCaseType.PIPELINE_FIX, event.projectId(), "PIPELINE", targetIid,
+                lockKey, attributes),
+                "PIPELINE_FIX:" + event.projectId() + ":" + pipelineId));
     }
 
     private static WebhookTask task(

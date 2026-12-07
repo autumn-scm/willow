@@ -87,6 +87,8 @@ class AdapterContractTest {
                 .contains("class Main {}");
         assertThat(adapter.getDefaultBranch("group/project")).isEqualTo("main");
         assertThat(adapter.hasOpenIssueFixMergeRequest("group/project", "willow/issue-4-")).isTrue();
+        assertThat(adapter.findOpenMergeRequestIidBySourceBranch(
+                "group/project", "willow/pipeline-fix-7-700")).contains("12");
         adapter.createBranch("group/project", "willow/fix", "main");
         assertThat(adapter.commitChanges("group/project", "willow/fix", "fix",
                 List.of(new FileChange("src/Main.java", FileChange.Action.UPDATE, "class Main {}"))))
@@ -141,6 +143,17 @@ class AdapterContractTest {
                 .isNotNull();
         assertThat(request("GET", "/api/v4/projects/group%2Fproject/merge_requests?state=opened&per_page=100&page=2"))
                 .isNotNull();
+    }
+
+    @Test
+    void pipelineMergeRequestLookupUsesTheEncodedSourceBranch() {
+        GitLabAdapter adapter = new GitLabAdapter(baseUrl + "/api/v4", "test-token");
+
+        assertThat(adapter.findOpenMergeRequestIidBySourceBranch(
+                "group/project", "willow/pipeline-fix-7-700")).contains("12");
+
+        assertThat(request("GET", "/api/v4/projects/group%2Fproject/merge_requests"
+                + "?state=opened&source_branch=willow%2Fpipeline-fix-7-700&per_page=100")).isNotNull();
     }
 
     @Test
@@ -277,6 +290,9 @@ class AdapterContractTest {
         }
         if (path.endsWith("/merge_requests/9") && method.equals("GET")) {
             return mergeRequestJson();
+        }
+        if (path.endsWith("/merge_requests?state=opened&source_branch=willow%2Fpipeline-fix-7-700&per_page=100")) {
+            return "[{\"iid\":12,\"state\":\"opened\",\"source_branch\":\"willow/pipeline-fix-7-700\"}]";
         }
         if (path.endsWith("/merge_requests?state=opened&per_page=100&page=1")
                 && paginateMergeRequestList) {

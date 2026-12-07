@@ -18,9 +18,11 @@ import org.mockito.ArgumentCaptor;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -50,8 +52,10 @@ class PipelineFixServiceTest {
                 new ModelResponse("Compilation failed because App.java references a missing symbol.",
                         "test", "summary", 10, 20, 0, 1));
         when(attemptPort.countAttempts("project", "7")).thenReturn(0L);
+        when(attemptPort.claimAttempt("project", "7", 2)).thenReturn(true);
         when(fixerService.fixPipelineFailure(org.mockito.ArgumentMatchers.eq("project"),
-                org.mockito.ArgumentMatchers.eq("7"),
+                org.mockito.ArgumentMatchers.eq("7"), org.mockito.ArgumentMatchers.eq("700"),
+                org.mockito.ArgumentMatchers.eq(1),
                 org.mockito.ArgumentMatchers.contains("COMPILATION_ERROR"))).thenReturn(RunStatus.COMPLETED);
 
         assertThat(service.handle(task())).isEqualTo(RunStatus.COMPLETED);
@@ -60,8 +64,10 @@ class PipelineFixServiceTest {
                 "### Team Helper pipeline failure summary\n\n"
                         + "Compilation failed because App.java references a missing symbol.");
         verify(fixerService).fixPipelineFailure(org.mockito.ArgumentMatchers.eq("project"),
-                org.mockito.ArgumentMatchers.eq("7"),
+                org.mockito.ArgumentMatchers.eq("7"), org.mockito.ArgumentMatchers.eq("700"),
+                org.mockito.ArgumentMatchers.eq(1),
                 org.mockito.ArgumentMatchers.contains("COMPILATION_ERROR"));
+        verify(attemptPort).claimAttempt("project", "7", 2);
         ArgumentCaptor<PromptInput> prompt = ArgumentCaptor.forClass(PromptInput.class);
         verify(promptPipeline).complete(prompt.capture());
         assertThat(prompt.getValue().modelRoute()).isEqualTo("pipeline-summary");
@@ -71,7 +77,7 @@ class PipelineFixServiceTest {
     }
 
     @Test
-    void doesNotAutoFixAfterTheAttemptLimitOrForAnUnownedBranch() {
+    void doesNotAutoFixAfterTheAttemptLimit() {
         when(rulesLoader.load("project")).thenReturn(context());
         when(scmPort.getMergeRequest("project", "7")).thenReturn(mr("feature/ordinary", List.of()));
         when(scmPort.getFailedJobIdsForPipeline("project", "700")).thenReturn(List.of("job-1"));
@@ -84,7 +90,25 @@ class PipelineFixServiceTest {
         assertThat(service.handle(task())).isEqualTo(RunStatus.COMPLETED);
 
         verify(scmPort).postMergeRequestComment(any(), any(), any());
-        verify(fixerService, never()).fixPipelineFailure(any(), any(), any());
+        verify(fixerService, never()).fixPipelineFailure(any(), any(), any(), anyInt(), any());
+        verify(attemptPort, never()).claimAttempt(any(), any(), anyInt());
+    }
+
+    @Test
+    void summaryOnlyPipelineRunDoesNotConsumeAnAutoFixAttempt() {
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "7"))
+                .thenReturn(mr("feature/ordinary", List.of()));
+        when(scmPort.getFailedJobIdsForPipeline("project", "700")).thenReturn(List.of("job-1"));
+        when(scmPort.getPipelineJobLog("project", "job-1")).thenReturn(
+                "[ERROR] src/main/java/App.java:[18,4] cannot find symbol");
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
+                new ModelResponse("A compilation issue was found.", "test", "summary", 10, 20, 0, 1));
+
+        assertThat(service.handle(task())).isEqualTo(RunStatus.COMPLETED);
+
+        verify(fixerService, never()).fixPipelineFailure(any(), any(), any(), anyInt(), any());
+        verify(attemptPort, never()).claimAttempt(any(), any(), anyInt());
     }
 
     @Test
@@ -98,13 +122,71 @@ class PipelineFixServiceTest {
         when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
                 new ModelResponse("One test failed.", "test", "summary", 10, 20, 0, 1));
         when(attemptPort.countAttempts("project", "7")).thenReturn(1L);
+        when(attemptPort.claimAttempt("project", "7", 2)).thenReturn(true);
         when(fixerService.fixPipelineFailure(org.mockito.ArgumentMatchers.eq("project"),
-                org.mockito.ArgumentMatchers.eq("7"), any())).thenReturn(RunStatus.COMPLETED);
+                org.mockito.ArgumentMatchers.eq("7"), org.mockito.ArgumentMatchers.eq("700"),
+                org.mockito.ArgumentMatchers.eq(2), any())).thenReturn(RunStatus.COMPLETED);
 
         assertThat(service.handle(task())).isEqualTo(RunStatus.COMPLETED);
 
         verify(fixerService).fixPipelineFailure(org.mockito.ArgumentMatchers.eq("project"),
-                org.mockito.ArgumentMatchers.eq("7"), any());
+                org.mockito.ArgumentMatchers.eq("7"), org.mockito.ArgumentMatchers.eq("700"),
+                org.mockito.ArgumentMatchers.eq(2), any());
+        verify(attemptPort).claimAttempt("project", "7", 2);
+    }
+
+    @Test
+    void branchPipelineWithoutMergeRequestMetadataResolvesTheProposalAndRetries() {
+        String sourceBranch = "team-helper/pipeline-fix-7-700";
+        when(scmPort.findOpenMergeRequestIidBySourceBranch("project", sourceBranch))
+                .thenReturn(Optional.of("12"));
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "12"))
+                .thenReturn(mr(sourceBranch, List.of("team-helper::auto-fix-ci")));
+        when(scmPort.getFailedJobIdsForPipeline("project", "701")).thenReturn(List.of("job-1"));
+        when(scmPort.getPipelineJobLog("project", "job-1")).thenReturn(
+                "[ERROR] src/main/java/App.java:[18,4] cannot find symbol");
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
+                new ModelResponse("A compilation issue remains.", "test", "summary", 10, 20, 0, 1));
+        when(attemptPort.countAttempts("project", "12")).thenReturn(1L);
+        when(attemptPort.claimAttempt("project", "12", 2)).thenReturn(true);
+        when(fixerService.fixPipelineFailure(org.mockito.ArgumentMatchers.eq("project"),
+                org.mockito.ArgumentMatchers.eq("12"), org.mockito.ArgumentMatchers.eq("701"),
+                org.mockito.ArgumentMatchers.eq(2), any())).thenReturn(RunStatus.COMPLETED);
+
+        assertThat(service.handle(branchPipelineTask(sourceBranch))).isEqualTo(RunStatus.COMPLETED);
+
+        verify(scmPort).findOpenMergeRequestIidBySourceBranch("project", sourceBranch);
+        verify(attemptPort).claimAttempt("project", "12", 2);
+        verify(fixerService).fixPipelineFailure(org.mockito.ArgumentMatchers.eq("project"),
+                org.mockito.ArgumentMatchers.eq("12"), org.mockito.ArgumentMatchers.eq("701"),
+                org.mockito.ArgumentMatchers.eq(2), any());
+    }
+
+    @Test
+    void mergeRequestPipelineRefResolvesItsMergeRequestIid() {
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "12"))
+                .thenReturn(mr("team-helper/pipeline-fix-7-700", List.of("team-helper::auto-fix-ci")));
+        when(scmPort.getFailedJobIdsForPipeline("project", "701")).thenReturn(List.of("job-1"));
+        when(scmPort.getPipelineJobLog("project", "job-1")).thenReturn(
+                "[ERROR] src/main/java/App.java:[18,4] cannot find symbol");
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
+                new ModelResponse("A compilation issue remains.", "test", "summary", 10, 20, 0, 1));
+        when(attemptPort.countAttempts("project", "12")).thenReturn(1L);
+        when(attemptPort.claimAttempt("project", "12", 2)).thenReturn(true);
+        when(fixerService.fixPipelineFailure(org.mockito.ArgumentMatchers.eq("project"),
+                org.mockito.ArgumentMatchers.eq("12"), org.mockito.ArgumentMatchers.eq("701"),
+                org.mockito.ArgumentMatchers.eq(2), any())).thenReturn(RunStatus.COMPLETED);
+
+        assertThat(service.handle(branchPipelineTask("refs/merge-requests/12/head")))
+                .isEqualTo(RunStatus.COMPLETED);
+
+        verify(scmPort).getMergeRequest("project", "12");
+        verify(scmPort, never()).findOpenMergeRequestIidBySourceBranch(any(), any());
+        verify(fixerService).fixPipelineFailure(org.mockito.ArgumentMatchers.eq("project"),
+                org.mockito.ArgumentMatchers.eq("12"), org.mockito.ArgumentMatchers.eq("701"),
+                org.mockito.ArgumentMatchers.eq(2), any());
     }
 
     private RepositoryContext context() {
@@ -119,5 +201,11 @@ class PipelineFixServiceTest {
     private static WebhookTask task() {
         return new WebhookTask(UseCaseType.PIPELINE_FIX, "project", "PIPELINE", "7",
                 "gitlab:project:mr:7", Map.of("mergeRequestIid", "7", "pipelineId", "700"));
+    }
+
+    private static WebhookTask branchPipelineTask(String pipelineRef) {
+        return new WebhookTask(UseCaseType.PIPELINE_FIX, "project", "PIPELINE", "701",
+                "gitlab:project:pipeline:701",
+                Map.of("pipelineId", "701", "pipelineRef", pipelineRef));
     }
 }

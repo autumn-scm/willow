@@ -47,7 +47,7 @@ class GitLabWebhookServiceTest {
                 "Merge Request Hook", "delivery", "{}", "project", "developer",
                 "update", null, List.of(), List.of(), false, false,
                 "7", "head", "previous", null, null, null, null,
-                null, null, null));
+                null, null, null, null));
 
         verify(deduplicationPort).claim(eq("GITLAB:delivery"), eq("project"),
                 eq(UseCaseType.MR_REVIEW), org.mockito.ArgumentMatchers.argThat(keys ->
@@ -145,6 +145,6 @@ class GitLabWebhookServiceTest {
                 "Note Hook", "delivery", "{}", "project", "developer",
                 "create", null, List.of(), List.of(), false, false,
                 "3", null, null, "MergeRequest", note, "61", "discussion",
-                null, null, null);
+                null, null, null, null);
     }
 }

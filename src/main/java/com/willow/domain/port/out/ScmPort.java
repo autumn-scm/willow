@@ -22,6 +22,8 @@ public interface ScmPort {
 
     MergeRequestDetails getMergeRequest(String projectId, String mrIid);
 
+    Optional<String> findOpenMergeRequestIidBySourceBranch(String projectId, String sourceBranch);
+
     List<DiffFile> getMergeRequestDiffs(String projectId, String mrIid);
 
     List<String> getMergeRequestCommitMessages(String projectId, String mrIid);

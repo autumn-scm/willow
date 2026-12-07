@@ -18,7 +18,7 @@ willow:
     identity:
         name: ${WILLOW_BOT_NAME:Willow}
     fixer:
-        max-context-files: ${WILLOW_FIXER_MAX_CONTEXT_FILES:8}
+        max-context-files: 8
     security:
         gitlab-webhook-secret: ${GITLAB_WEBHOOK_SECRET:}
         gitlab-webhook-signing-token: ${GITLAB_WEBHOOK_SIGNING_TOKEN:}

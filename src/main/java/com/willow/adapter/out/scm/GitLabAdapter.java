@@ -165,6 +165,28 @@ public class GitLabAdapter implements ScmPort {
     }
 
     @Override
+    public Optional<String> findOpenMergeRequestIidBySourceBranch(String projectId, String sourceBranch) {
+        if (sourceBranch == null || sourceBranch.isBlank()) {
+            throw new IllegalArgumentException("Source branch must not be blank");
+        }
+        JsonNode mergeRequests = getJson("/projects/" + encodeProject(projectId)
+                + "/merge_requests?state=opened&source_branch=" + encodePathSegment(sourceBranch)
+                + "&per_page=100");
+        if (mergeRequests.isArray()) {
+            for (JsonNode mergeRequest : mergeRequests) {
+                if ("opened".equals(mergeRequest.path("state").asText())
+                        && sourceBranch.equals(mergeRequest.path("source_branch").asText())) {
+                    String iid = text(mergeRequest, "iid");
+                    if (iid != null && !iid.isBlank()) {
+                        return Optional.of(iid);
+                    }
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    @Override
     public List<DiffFile> getMergeRequestDiffs(String projectId, String mrIid) {
         JsonNode array = getJson("/projects/" + encodeProject(projectId)
                 + "/merge_requests/" + mrIid + "/diffs");

@@ -43,3 +43,11 @@ CREATE TABLE kpi_feedback_events (
 );
 
 CREATE INDEX idx_kpi_feedback_project_time ON kpi_feedback_events (project_id, recorded_at DESC);
+
+-- 4. Durable, bounded count of automatic pipeline-fix attempts per merge request
+CREATE TABLE pipeline_fix_attempts (
+    project_id TEXT NOT NULL,
+    merge_request_iid TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    PRIMARY KEY (project_id, merge_request_iid)
+);

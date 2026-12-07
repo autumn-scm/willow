@@ -1,6 +1,7 @@
 package com.willow;
 
 import com.willow.application.service.GuardrailsService;
+import com.willow.application.port.out.PipelineFixAttemptPort;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -36,6 +37,9 @@ class WillowApplicationTests {
     @Autowired
     private GuardrailsService guardrailsService;
 
+    @Autowired
+    private PipelineFixAttemptPort pipelineFixAttemptPort;
+
     @Test
     void contextLoadsAndSqliteFlywaySchemaIsApplied() {
         String journalMode = jdbcClient
@@ -65,8 +69,32 @@ class WillowApplicationTests {
                 "flyway_schema_history",
                 "kpi_feedback_events",
                 "kpi_logs",
-                "processed_events"
+                "processed_events",
+                "pipeline_fix_attempts"
         );
+    }
+
+    @Test
+    void pipelineFixAttemptsAreAtomicallyBoundedPerMergeRequest() {
+        String projectId = "pipeline-attempt-" + UUID.randomUUID();
+
+        assertThat(pipelineFixAttemptPort.countAttempts(projectId, "3")).isZero();
+        assertThat(pipelineFixAttemptPort.claimAttempt(projectId, "3", 0)).isFalse();
+        assertThat(pipelineFixAttemptPort.claimAttempt(projectId, "3", 2)).isTrue();
+        assertThat(pipelineFixAttemptPort.claimAttempt(projectId, "3", 2)).isTrue();
+        assertThat(pipelineFixAttemptPort.claimAttempt(projectId, "3", 2)).isFalse();
+        assertThat(pipelineFixAttemptPort.countAttempts(projectId, "3")).isEqualTo(2);
+    }
+
+    @Test
+    void pipelineFixAttemptCountCanBeCarriedToProposalMergeRequest() {
+        String projectId = "pipeline-proposal-attempt-" + UUID.randomUUID();
+
+        pipelineFixAttemptPort.initializeAttempts(projectId, "12", 1);
+
+        assertThat(pipelineFixAttemptPort.countAttempts(projectId, "12")).isEqualTo(1);
+        assertThat(pipelineFixAttemptPort.claimAttempt(projectId, "12", 2)).isTrue();
+        assertThat(pipelineFixAttemptPort.countAttempts(projectId, "12")).isEqualTo(2);
     }
 
     @Test

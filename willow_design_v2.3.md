@@ -564,7 +564,7 @@ Instead of storing review/security state in a local database, the bot embeds inv
 ### UC2: Issue Fixing (`FixerService.fixIssue`)
 
 1. **Pre-condition:** Issue has label `<bot-slug>::ready` and is not closed. (Check via GitLab API that no open `<bot-slug>/issue-<iid>-*` MR already exists to stay idempotent.)
-2. **Gather Context:** Fetch issue details, acceptance criteria, `AGENTS.md`, and up to `willow.fixer.max-context-files` relevant repository files (default 8, configurable with `WILLOW_FIXER_MAX_CONTEXT_FILES`) via `ScmPort.getFileContent` based on file paths/class names mentioned in the issue or acceptance criteria.
+2. **Gather Context:** Fetch issue details, acceptance criteria, `AGENTS.md`, and up to `willow.fixer.max-context-files` relevant repository files (default 8, configured in `application.yml`) via `ScmPort.getFileContent` based on file paths/class names mentioned in the issue or acceptance criteria.
 3. **Generate Patch:** Call `ModelPort` (`fixing` route) instructing it to output a JSON payload of `FileChange` objects (`filePath`, `action`, `content`) + `commitMessage` + `mrSummary`.
 4. **Static & Guardrail Validation:**
 
@@ -603,7 +603,7 @@ Instead of storing review/security state in a local database, the bot embeds inv
 - If all changed files match `skip_ai_review_if_only_paths`, skip LLM review.
 - Otherwise, build prompt with `AGENTS.md`, Jira acceptance criteria, and redacted diffs.
 - Request structured JSON array of findings: `[{ "filePath": "...", "newLine": 42, "severity": "WARN|BUG", "confidence": 0.88, "comment": "..." }]`.
-- Filter findings where `confidence >= min_comment_confidence`, cap at `max_inline_comments`, and post via `ScmPort.postInlineDiffComment(...)`.
+- Filter findings where `confidence >= min_comment_confidence`, deduplicate matching normalized comments for the same file within the response, cap at `max_inline_comments`, and post via `ScmPort.postInlineDiffComment(...)`.
 
 ### UC4: Fixing Review Comments (`FixerService.fixReviewComment`)
 
@@ -626,7 +626,8 @@ Instead of storing review/security state in a local database, the bot embeds inv
 
 4. **Conditional Auto-Fix Handoff:**
 
-- Count existing `PIPELINE_FIX` entries for this `project_id` + `target_iid` in SQLite `kpi_logs`. If the MR branch starts with `<bot-slug>/` (or has label `<bot-slug>::auto-fix-ci`) and attempt count `< max_pipeline_fix_attempts` and failure category is `COMPILATION_ERROR` or `TEST_FAILURE`, invoke `FixerService` directly with the extracted failure trace.
+- Count claimed auto-fix attempts for this `project_id` + MR IID in SQLite `pipeline_fix_attempts`; summary-only pipeline runs do not consume the limit. If the MR branch starts with `<bot-slug>/` (or has label `<bot-slug>::auto-fix-ci`), attempts remain below `max_pipeline_fix_attempts`, and the failure category is `COMPILATION_ERROR` or `TEST_FAILURE`, claim an attempt and invoke `FixerService` with the extracted failure trace.
+- On the first fix, create a `<bot-slug>/pipeline-fix-...` branch from the failing MR's source branch and open a proposal MR targeting that source branch. Seed the proposal MR's attempt count with the claimed attempt. If a later pipeline fails on that proposal MR, commit the next fix to the same branch without opening another MR; stop when `max_pipeline_fix_attempts` is reached.
 
 ### UC6: Standalone Security Check (`SecurityCheckService`)
 

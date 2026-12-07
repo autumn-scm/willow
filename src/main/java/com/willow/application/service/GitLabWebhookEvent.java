@@ -23,7 +23,8 @@ public record GitLabWebhookEvent(
         String discussionId,
         String pipelineStatus,
         String pipelineId,
-        String pipelineMergeRequestIid) {
+        String pipelineMergeRequestIid,
+        String pipelineRef) {
 
     public GitLabWebhookEvent {
         labels = List.copyOf(labels);

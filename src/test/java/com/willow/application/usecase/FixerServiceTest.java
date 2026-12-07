@@ -1,6 +1,7 @@
 package com.willow.application.usecase;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.willow.application.port.out.PipelineFixAttemptPort;
 import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
 import com.willow.application.service.BotIdentity;
@@ -30,6 +31,7 @@ import java.util.Optional;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -38,13 +40,14 @@ import static org.mockito.Mockito.when;
 class FixerServiceTest {
 
     private final BotIdentity botIdentity = new BotIdentity("Willow");
+    private final PipelineFixAttemptPort pipelineFixAttemptPort = mock(PipelineFixAttemptPort.class);
     private final ScmPort scmPort = mock(ScmPort.class);
     private final RulesLoaderService rulesLoader = mock(RulesLoaderService.class);
     private final PromptPipeline promptPipeline = mock(PromptPipeline.class);
     private final GuardrailsService guardrails = new GuardrailsService(
             (projectId, tag, count) -> {});
     private final FixerService service = new FixerService(
-            scmPort, rulesLoader, promptPipeline, guardrails, new ObjectMapper(),
+            scmPort, rulesLoader, promptPipeline, guardrails, pipelineFixAttemptPort, new ObjectMapper(),
             botIdentity, 8, Clock.fixed(Instant.parse("2026-12-06T15:00:00Z"), ZoneOffset.UTC));
 
     @Test
@@ -105,6 +108,25 @@ class FixerServiceTest {
     }
 
     @Test
+    void derivesCommitSubjectFromModelSummaryWhenCommitMessageIsOmitted() {
+        when(scmPort.getIssue("project", "42")).thenReturn(new IssueDetails(
+                "id", "42", "project", "Fix parser", "## Acceptance Criteria\n- Parse input",
+                "alice", List.of("willow::ready"), "opened", "issue-url"));
+        when(scmPort.hasOpenIssueFixMergeRequest("project", "willow/issue-42-")).thenReturn(false);
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(new ModelResponse("""
+                {"changes":[{"filePath":"Parser.java","action":"CREATE","content":"class Parser {}"}],
+                 "mrSummary":"Add a parser for valid input"}
+                """, "test", "fixer", 10, 20, 0, 1));
+
+        assertThat(service.fixIssue(issueTask())).isEqualTo(RunStatus.COMPLETED);
+
+        verify(scmPort).commitChanges("project", "willow/issue-42-20261206150000",
+                "Add a parser for valid input",
+                List.of(new FileChange("Parser.java", FileChange.Action.CREATE, "class Parser {}")));
+    }
+
+    @Test
     void existingIssueFixMergeRequestPreventsDuplicateModelAndBranchWork() {
         when(scmPort.getIssue("project", "42")).thenReturn(new IssueDetails(
                 "id", "42", "project", "Fix parser", "", "alice",
@@ -122,7 +144,7 @@ class FixerServiceTest {
     void renamedIdentityUsesConfiguredWorkflowNamesOnly() {
         BotIdentity renamedIdentity = new BotIdentity("Team Helper");
         FixerService renamedService = new FixerService(
-                scmPort, rulesLoader, promptPipeline, guardrails, new ObjectMapper(),
+                scmPort, rulesLoader, promptPipeline, guardrails, pipelineFixAttemptPort, new ObjectMapper(),
                 renamedIdentity, 8, Clock.fixed(Instant.parse("2026-12-06T15:00:00Z"), ZoneOffset.UTC));
         when(scmPort.getIssue("project", "42")).thenReturn(new IssueDetails(
                 "id", "42", "project", "Fix parser", "## Acceptance Criteria\n- Parse input",
@@ -193,7 +215,7 @@ class FixerServiceTest {
     @Test
     void issueFixContextUsesConfiguredMaximumFileCount() {
         FixerService oneFileContextService = new FixerService(
-                scmPort, rulesLoader, promptPipeline, guardrails, new ObjectMapper(),
+                scmPort, rulesLoader, promptPipeline, guardrails, pipelineFixAttemptPort, new ObjectMapper(),
                 botIdentity, 1, Clock.fixed(Instant.parse("2026-12-06T15:00:00Z"), ZoneOffset.UTC));
         when(scmPort.getIssue("project", "42")).thenReturn(new IssueDetails(
                 "id", "42", "project", "Fix parser",
@@ -216,6 +238,62 @@ class FixerServiceTest {
         verify(promptPipeline).complete(prompt.capture());
         assertThat(prompt.getValue().forgeContent()).contains("File src/One.java:")
                 .doesNotContain("File src/Two.java:");
+    }
+
+    @Test
+    void firstPipelineFixCreatesProposalBranchAndSeedsItsAttemptCount() {
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr());
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(new ModelResponse("""
+                {"changes":[{"filePath":"src/Parser.java","action":"UPDATE","content":"class Parser {}"}],
+                 "commitMessage":"Fix parser compilation","explanation":"Corrected the parser compile error."}
+                """, "test", "fixer", 10, 20, 0, 1));
+        when(scmPort.createMergeRequest("project", "willow/pipeline-fix-7-700", "feature",
+                "Pipeline fix for !7",
+                "Proposed CI fix for merge request !7.\n\nCorrected the parser compile error.",
+                List.of("willow::automated", "willow::auto-fix-ci")))
+                .thenReturn(new MergeRequestDetails("proposal", "12", "project", "Pipeline fix for !7",
+                        "description", "willow/pipeline-fix-7-700", "feature",
+                        "head", "base", false, "willow-bot",
+                        List.of("willow::automated", "willow::auto-fix-ci"), "opened", "proposal-url"));
+
+        assertThat(service.fixPipelineFailure("project", "7", "700", 1, "COMPILATION_ERROR details"))
+                .isEqualTo(RunStatus.COMPLETED);
+
+        verify(scmPort).createBranch("project", "willow/pipeline-fix-7-700", "feature");
+        verify(scmPort).commitChanges("project", "willow/pipeline-fix-7-700",
+                "Fix parser compilation",
+                List.of(new FileChange("src/Parser.java", FileChange.Action.UPDATE, "class Parser {}")));
+        verify(scmPort).createMergeRequest("project", "willow/pipeline-fix-7-700", "feature",
+                "Pipeline fix for !7",
+                "Proposed CI fix for merge request !7.\n\nCorrected the parser compile error.",
+                List.of("willow::automated", "willow::auto-fix-ci"));
+        verify(pipelineFixAttemptPort).initializeAttempts("project", "12", 1);
+    }
+
+    @Test
+    void laterPipelineFixCommitsOnTheExistingProposalBranch() {
+        MergeRequestDetails proposal = new MergeRequestDetails(
+                "proposal", "12", "project", "Pipeline fix for !7", "description",
+                "willow/pipeline-fix-7-700", "feature", "head", "base",
+                false, "willow-bot", List.of("willow::automated", "willow::auto-fix-ci"),
+                "opened", "proposal-url");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "12")).thenReturn(proposal);
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(new ModelResponse("""
+                {"changes":[{"filePath":"src/Parser.java","action":"UPDATE","content":"class Parser { }"}],
+                 "commitMessage":"Fix remaining parser test","explanation":"Fixed the remaining test failure."}
+                """, "test", "fixer", 10, 20, 0, 1));
+
+        assertThat(service.fixPipelineFailure("project", "12", "701", 2, "TEST_FAILURE details"))
+                .isEqualTo(RunStatus.COMPLETED);
+
+        verify(scmPort, never()).createBranch(any(), any(), any());
+        verify(scmPort).commitChanges("project", "willow/pipeline-fix-7-700",
+                "Fix remaining parser test",
+                List.of(new FileChange("src/Parser.java", FileChange.Action.UPDATE, "class Parser { }")));
+        verify(scmPort, never()).createMergeRequest(any(), any(), any(), any(), any(), any());
+        verify(pipelineFixAttemptPort, never()).initializeAttempts(any(), any(), anyInt());
     }
 
     @Test

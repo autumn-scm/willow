@@ -27,6 +27,8 @@ import org.springframework.stereotype.Service;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Service
 @ConditionalOnMissingBean(name = "pipelineFixHandler")
@@ -34,6 +36,8 @@ public class PipelineFixService implements WebhookTaskHandler {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(PipelineFixService.class);
     private static final int MAX_EXTRACTED_LOG_LENGTH = 3_999;
+    private static final Pattern MERGE_REQUEST_REF = Pattern.compile(
+            "^refs/merge-requests/([0-9]+)/(?:head|merge)$");
 
     private final ScmPort scmPort;
     private final RulesLoaderService rulesLoader;
@@ -90,8 +94,28 @@ public class PipelineFixService implements WebhookTaskHandler {
         }
         String mrIid = task.attributes().get("mergeRequestIid");
         String pipelineId = task.attributes().get("pipelineId");
-        if (mrIid == null || mrIid.isBlank() || pipelineId == null || pipelineId.isBlank()) {
-            throw new IllegalArgumentException("Pipeline task must include mergeRequestIid and pipelineId");
+        if (pipelineId == null || pipelineId.isBlank()) {
+            throw new IllegalArgumentException("Pipeline task must include pipelineId");
+        }
+        if (mrIid == null || mrIid.isBlank()) {
+            String pipelineRef = task.attributes().get("pipelineRef");
+            if (pipelineRef == null || pipelineRef.isBlank()) {
+                throw new IllegalArgumentException(
+                        "Pipeline task must include mergeRequestIid or pipelineRef");
+            }
+            String sourceBranch = pipelineRef.startsWith("refs/heads/")
+                    ? pipelineRef.substring("refs/heads/".length())
+                    : pipelineRef;
+            Matcher mergeRequestRef = MERGE_REQUEST_REF.matcher(pipelineRef);
+            mrIid = mergeRequestRef.matches()
+                    ? mergeRequestRef.group(1)
+                    : scmPort.findOpenMergeRequestIidBySourceBranch(task.projectId(), sourceBranch).orElse(null);
+            if (mrIid == null) {
+                LOGGER.info("Pipeline failure skipped (no open MR for pipeline branch): projectId={}, "
+                                + "pipeline={}, branch={}",
+                        task.projectId(), pipelineId, sourceBranch);
+                return RunStatus.SKIPPED;
+            }
         }
 
         RepositoryContext context = rulesLoader.load(task.projectId());
@@ -132,14 +156,22 @@ public class PipelineFixService implements WebhookTaskHandler {
                 && mr.sourceBranch().startsWith(botIdentity.slug() + "/");
         String autoFixLabel = botIdentity.label("auto-fix-ci");
         boolean eligibleLabel = mr.labels().stream()
-                .anyMatch(label -> autoFixLabel.equalsIgnoreCase(label));
-        boolean autoFixTriggered = (eligibleBranch || eligibleLabel)
-                && attemptPort.countAttempts(task.projectId(), mrIid) < maxFixAttempts
-                && (category == FailureCategory.COMPILATION_ERROR || category == FailureCategory.TEST_FAILURE);
-        LOGGER.info("Pipeline failure summarized: projectId={}, mr=!{}, pipeline={}, failedJobs={}, category={}, autoFixTriggered={}",
-                task.projectId(), mrIid, pipelineId, failedJobIds.size(), category, autoFixTriggered);
+                .anyMatch(label -> label != null && autoFixLabel.equalsIgnoreCase(label));
+        long attempts = attemptPort.countAttempts(task.projectId(), mrIid);
+        boolean eligibleCategory = category == FailureCategory.COMPILATION_ERROR
+                || category == FailureCategory.TEST_FAILURE;
+        boolean autoFixTriggered = false;
+        if ((eligibleBranch || eligibleLabel) && attempts < maxFixAttempts && eligibleCategory) {
+            autoFixTriggered = attemptPort.claimAttempt(task.projectId(), mrIid, maxFixAttempts);
+        }
+        LOGGER.info("Pipeline failure summarized: projectId={}, mr=!{}, pipeline={}, failedJobs={}, "
+                        + "category={}, sourceBranchEligible={}, labelEligible={} (label={}), "
+                        + "fixAttempts={}/{}, autoFixTriggered={}",
+                task.projectId(), mrIid, pipelineId, failedJobIds.size(), category, eligibleBranch,
+                eligibleLabel, autoFixLabel, attempts, maxFixAttempts, autoFixTriggered);
         if (autoFixTriggered) {
-            return fixerService.fixPipelineFailure(task.projectId(), mrIid, extractedLogs);
+            return fixerService.fixPipelineFailure(
+                    task.projectId(), mrIid, pipelineId, Math.toIntExact(attempts + 1), extractedLogs);
         }
         return RunStatus.COMPLETED;
     }

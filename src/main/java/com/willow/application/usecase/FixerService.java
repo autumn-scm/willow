@@ -2,6 +2,7 @@ package com.willow.application.usecase;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.willow.application.port.out.PipelineFixAttemptPort;
 import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
 import com.willow.application.service.GuardrailsService;
@@ -69,6 +70,7 @@ public class FixerService {
     private final RulesLoaderService rulesLoader;
     private final PromptPipeline promptPipeline;
     private final GuardrailsService guardrails;
+    private final PipelineFixAttemptPort pipelineFixAttemptPort;
     private final ObjectMapper objectMapper;
     private final Clock clock;
     private final BotIdentity botIdentity;
@@ -80,10 +82,11 @@ public class FixerService {
                         RulesLoaderService rulesLoader,
                         PromptPipeline promptPipeline,
                         GuardrailsService guardrails,
+                        PipelineFixAttemptPort pipelineFixAttemptPort,
                         ObjectMapper objectMapper,
                         BotIdentity botIdentity,
                         @Value("${willow.fixer.max-context-files:8}") int maxContextFiles) {
-        this(scmPort, rulesLoader, promptPipeline, guardrails, objectMapper,
+        this(scmPort, rulesLoader, promptPipeline, guardrails, pipelineFixAttemptPort, objectMapper,
                 botIdentity, maxContextFiles, Clock.systemUTC());
     }
 
@@ -91,6 +94,7 @@ public class FixerService {
                  RulesLoaderService rulesLoader,
                  PromptPipeline promptPipeline,
                  GuardrailsService guardrails,
+                 PipelineFixAttemptPort pipelineFixAttemptPort,
                  ObjectMapper objectMapper,
                  BotIdentity botIdentity,
                  int maxContextFiles,
@@ -99,6 +103,8 @@ public class FixerService {
         this.rulesLoader = Objects.requireNonNull(rulesLoader, "rulesLoader must not be null");
         this.promptPipeline = Objects.requireNonNull(promptPipeline, "promptPipeline must not be null");
         this.guardrails = Objects.requireNonNull(guardrails, "guardrails must not be null");
+        this.pipelineFixAttemptPort = Objects.requireNonNull(
+                pipelineFixAttemptPort, "pipelineFixAttemptPort must not be null");
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
         this.botIdentity = Objects.requireNonNull(botIdentity, "botIdentity must not be null");
         if (maxContextFiles < 0) {
@@ -245,9 +251,13 @@ public class FixerService {
         return RunStatus.COMPLETED;
     }
 
-    public RunStatus fixPipelineFailure(String projectId, String mergeRequestIid, String failureTrace) {
-        if (projectId == null || projectId.isBlank() || mergeRequestIid == null || mergeRequestIid.isBlank()) {
-            throw new IllegalArgumentException("Project and merge request identifiers must not be blank");
+    public RunStatus fixPipelineFailure(
+            String projectId, String mergeRequestIid, String pipelineId, int attemptNumber, String failureTrace) {
+        if (projectId == null || projectId.isBlank()
+                || mergeRequestIid == null || mergeRequestIid.isBlank()
+                || pipelineId == null || !pipelineId.matches("[0-9]+")
+                || attemptNumber < 1) {
+            throw new IllegalArgumentException("Project, merge request, pipeline, and attempt identifiers are invalid");
         }
         RepositoryContext context = rulesLoader.load(projectId);
         MergeRequestDetails mr = scmPort.getMergeRequest(projectId, mergeRequestIid);
@@ -268,16 +278,42 @@ public class FixerService {
         }
         String forgeContent = "Deterministically extracted pipeline failure:\n"
                 + valueOrEmpty(failureTrace) + "\nRelevant merge request files:\n" + files;
+        boolean existingPipelineFixBranch = mr.sourceBranch().startsWith(botIdentity.branch("pipeline-fix-"));
+        String changesBranch = existingPipelineFixBranch
+                ? mr.sourceBranch()
+                : botIdentity.branch("pipeline-fix-" + mr.iid() + "-" + pipelineId);
         FixPatch patch = generatePatch(projectId, context, UseCaseType.ISSUE_FIX,
                 "gitlab_pipeline_failure",
-                "Fix the supplied compilation or test failure on the existing merge request branch. "
+                "Fix the supplied compilation or test failure. "
                         + "Return JSON with changes (filePath, action, content), commitMessage, and explanation. "
                         + "Do not claim tests were run.",
                 forgeContent);
         validatePatch(patch, context.rules(), List.of(), projectId);
-        scmPort.commitChanges(projectId, mr.sourceBranch(), patch.commitMessage(), patch.changes());
-        LOGGER.info("Pipeline auto-fix committed: projectId={}, mr=!{}, branch={}, filesChanged={}",
-                projectId, mergeRequestIid, mr.sourceBranch(), patch.changes().size());
+        if (!existingPipelineFixBranch) {
+            scmPort.createBranch(projectId, changesBranch, mr.sourceBranch());
+        }
+        scmPort.commitChanges(projectId, changesBranch, patch.commitMessage(), patch.changes());
+        if (!existingPipelineFixBranch) {
+            MergeRequestDetails proposal = scmPort.createMergeRequest(
+                    projectId,
+                    changesBranch,
+                    mr.sourceBranch(),
+                    "Pipeline fix for !" + mr.iid(),
+                    "Proposed CI fix for merge request !" + mr.iid() + ".\n\n"
+                            + patch.mrSummary(),
+                    List.of(botIdentity.label("automated"), botIdentity.label("auto-fix-ci")));
+            if (proposal.iid() == null || proposal.iid().isBlank()) {
+                throw new IllegalStateException("GitLab returned a pipeline-fix MR without an IID");
+            }
+            pipelineFixAttemptPort.initializeAttempts(projectId, proposal.iid(), attemptNumber);
+            LOGGER.info("Pipeline auto-fix proposed: projectId={}, sourceMr=!{}, proposalMr=!{}, "
+                            + "branch={}, attempt={}",
+                    projectId, mergeRequestIid, proposal.iid(), changesBranch, attemptNumber);
+        } else {
+            LOGGER.info("Pipeline auto-fix committed to proposal branch: projectId={}, mr=!{}, "
+                            + "branch={}, attempt={}, filesChanged={}",
+                    projectId, mergeRequestIid, changesBranch, attemptNumber, patch.changes().size());
+        }
         return RunStatus.COMPLETED;
     }
 
@@ -336,7 +372,17 @@ public class FixerService {
             String mrSummary = textValue(root, "mrSummary");
             String explanation = textValue(root, "explanation");
             if (commitMessage == null || commitMessage.isBlank()) {
-                throw new IllegalArgumentException("Fixing model response must include a commitMessage");
+                String fallbackSubject = firstNonBlank(explanation, mrSummary);
+                if (fallbackSubject == null) {
+                    throw new IllegalArgumentException(
+                            "Fixing model response must include a commitMessage or a non-empty explanation/mrSummary");
+                }
+                commitMessage = fallbackSubject.lines().findFirst().orElse("").trim();
+                if (commitMessage.isBlank()) {
+                    throw new IllegalArgumentException(
+                            "Fixing model response must include a non-empty commitMessage or explanation/mrSummary");
+                }
+                LOGGER.warn("Fixing model omitted commitMessage; deriving commit subject from its explanation/summary");
             }
             String description = mrSummary == null ? "" : mrSummary.trim();
             if (description.isBlank()) {
@@ -464,6 +510,13 @@ public class FixerService {
 
     private static String valueOrEmpty(String value) {
         return value == null ? "" : value;
+    }
+
+    private static String firstNonBlank(String preferred, String alternate) {
+        if (preferred != null && !preferred.isBlank()) {
+            return preferred.trim();
+        }
+        return alternate == null || alternate.isBlank() ? null : alternate.trim();
     }
 
     private static void requireUseCase(WebhookTask task, UseCaseType expected) {

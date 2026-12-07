@@ -26,12 +26,16 @@ GitLab's generated mention (for example, `@project_1_bot_...`). Without it, comm
 fixing still accepts a mention of the configured identity slug, such as
 `@team-helper`. Configuring the username also filters webhooks authored by that bot.
 
-Issue-fix context lookup is limited by `WILLOW_FIXER_MAX_CONTEXT_FILES` (default
-`8`). Set it to `0` to disable retrieving referenced repository files; the issue
-description, acceptance criteria, and repository guidelines are still provided.
+Issue-fix context lookup is limited by `willow.fixer.max-context-files` in
+`src/main/resources/application.yml` (default `8`). Set it to `0` to disable
+retrieving referenced repository files; the issue description, acceptance criteria,
+and repository guidelines are still provided.
 Comment fixes are committed to a separate bot branch and proposed through a merge
 request targeting the original MR's source branch; the bot no longer writes directly
 to that branch.
+Pipeline auto-fixes also use a proposal MR: the first fix creates a branch targeting
+the failing MR's source branch, and later failed pipelines can add fixes to that same
+branch up to `willow.budgets.max-pipeline-fix-attempts` in `application.yml`.
 
 The model routes and token prices are configured in `src/main/resources/application.yml`.
 `LLM_GATEWAY_URL` and `LLM_GATEWAY_API_KEY` configure the OpenAI-compatible provider;

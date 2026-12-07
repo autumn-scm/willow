@@ -256,6 +256,7 @@ public class ReviewService implements WebhookTaskHandler {
             for (DiffFile diff : diffs) {
                 allowedFiles.add(diff.newPath() == null ? diff.oldPath() : diff.newPath());
             }
+            Set<String> postedFindingKeys = new LinkedHashSet<>();
             int posted = 0;
             for (JsonNode finding : findings) {
                 if (finding == null || !finding.isObject()) {
@@ -275,6 +276,11 @@ public class ReviewService implements WebhookTaskHandler {
                         || comment == null || comment.isBlank()
                         || !allowedFiles.contains(filePath)
                         || !conventionChecker.containsAddedLine(diffs, filePath, newLine)) {
+                    continue;
+                }
+                String normalizedComment = comment.trim().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
+                String findingKey = filePath.replace('\\', '/') + "\n" + normalizedComment;
+                if (!postedFindingKeys.add(findingKey)) {
                     continue;
                 }
                 scmPort.postInlineDiffComment(task.projectId(), task.targetIid(),
