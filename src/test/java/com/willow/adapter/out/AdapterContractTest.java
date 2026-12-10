@@ -80,6 +80,7 @@ class AdapterContractTest {
         var discussions = adapter.getMergeRequestDiscussions("group/project", "9");
         adapter.updateMergeRequest("group/project", "9", "updated", List.of("risk::high"), List.of("risk::low"));
         adapter.postMergeRequestComment("group/project", "9", "mr note");
+        adapter.updateMergeRequestComment("group/project", "9", "note-1", "updated mr note");
         adapter.postInlineDiffComment("group/project", "9", "head", "base", "start",
                 "src/Main.java", 12, "inline note");
         adapter.replyToDiscussion("group/project", "9", "discussion-1", "reply");
@@ -119,6 +120,8 @@ class AdapterContractTest {
                         "\"head_sha\":\"head\"", "\"start_sha\":\"start\"");
         assertThat(request("POST", "/api/v4/projects/group%2Fproject/repository/commits").body())
                 .contains("\"action\":\"update\"", "\"file_path\":\"src/Main.java\"");
+        assertThat(request("PUT", "/api/v4/projects/group%2Fproject/merge_requests/9/notes/note-1").body())
+                .contains("\"body\":\"updated mr note\"");
     }
 
     @Test

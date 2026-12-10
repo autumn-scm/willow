@@ -1,0 +1,10 @@
+.git
+.vscode
+.env
+.env.*
+!.env.example
+target
+data
+*.db
+*.db-shm
+*.db-wal

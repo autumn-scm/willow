@@ -271,6 +271,14 @@ public class GitLabAdapter implements ScmPort {
     }
 
     @Override
+    public void updateMergeRequestComment(String projectId, String mrIid, String noteId, String markdownBody) {
+        sendJson(restClient.put()
+                        .uri(endpoint("/projects/" + encodeProject(projectId) + "/merge_requests/" + mrIid
+                                + "/notes/" + encodePathSegment(noteId))),
+                java.util.Map.of("body", markdownBody));
+    }
+
+    @Override
     public void postInlineDiffComment(String projectId, String mrIid, String headSha, String baseSha,
                                       String startSha, String filePath, int newLine, String markdownBody) {
         java.util.Map<String, Object> position = new java.util.LinkedHashMap<>();

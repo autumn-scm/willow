@@ -34,6 +34,8 @@ public interface ScmPort {
 
     void postMergeRequestComment(String projectId, String mrIid, String markdownBody);
 
+    void updateMergeRequestComment(String projectId, String mrIid, String noteId, String markdownBody);
+
     void postInlineDiffComment(String projectId, String mrIid, String headSha, String baseSha, String startSha,
                                String filePath, int newLine, String markdownBody);
 

@@ -41,6 +41,35 @@ The model routes and token prices are configured in `src/main/resources/applicat
 `LLM_GATEWAY_URL` and `LLM_GATEWAY_API_KEY` configure the OpenAI-compatible provider;
 `OLLAMA_BASE_URL` configures Ollama. Each route's token prices are configured directly in EUR.
 
+## Run with Docker
+
+Docker Compose builds a Java 25 image that includes Semgrep, Gitleaks, and Trivy for
+security checks. The SQLite database is stored in the persistent `willow-data` volume.
+
+1. Copy `.env.example` to `.env` and set the GitLab credentials and webhook signing
+   token. Keep `.env` private; Compose passes its values to the container.
+2. Build and start Willow:
+
+    ```powershell
+    docker compose up --build -d
+    ```
+
+3. Check startup and health:
+
+    ```powershell
+    docker compose ps
+    docker compose logs -f willow
+    ```
+
+Willow listens on port `8080`; configure GitLab to reach
+`https://<host>/api/webhooks/gitlab` (a public HTTPS tunnel can be used for local
+testing). Compose points Ollama at the Docker host on port `11434`; change
+`OLLAMA_BASE_URL` in `compose.yaml` if Ollama is hosted elsewhere. Semgrep rules and
+Trivy vulnerability data may need internet access when scans run.
+
+Use `docker compose down` to stop Willow without deleting its database. To remove the
+database as well, explicitly remove the `willow-data` volume.
+
 ## Repository triage and review rules
 
 Repositories can define their workflow rules in `.autumn/rules.yaml` on the default
