@@ -45,7 +45,7 @@ RUN set -eux; \
     rm -f /tmp/gitleaks.tar.gz /tmp/gitleaks-checksums.txt /tmp/trivy.tar.gz /tmp/trivy-checksums.txt
 
 RUN useradd --system --uid 10001 --create-home willow \
-    && mkdir -p /data /tmp/willow-workspaces \
+    && mkdir -p /data /tmp/willow-workspaces /home/willow/.cache/trivy \
     && chown -R willow:willow /data /tmp/willow-workspaces /home/willow
 
 WORKDIR /app

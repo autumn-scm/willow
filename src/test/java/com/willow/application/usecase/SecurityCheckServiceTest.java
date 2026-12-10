@@ -102,11 +102,12 @@ class SecurityCheckServiceTest {
 
         when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
                 new ModelResponse(
-                        "{\"riskExplanation\":\"Exposed token\",\"remediation\":\"Revoke and use env var\"}",
-                        "local", "qwen", 10, 15, 0.0, 5),
-                new ModelResponse(
-                        "{\"riskExplanation\":\"SQL injection risk\",\"remediation\":\"Use PreparedStatement\"}",
-                        "local", "qwen", 12, 18, 0.0, 5));
+                        """
+                                {"findings":[
+                                  {"index":1,"explanation":"SQL injection risk. Remediation: Use PreparedStatement."}
+                                ]}
+                                """,
+                        "local", "qwen", 22, 33, 0.0, 5));
 
         RunStatus status = service().handle(task());
 
@@ -119,22 +120,26 @@ class SecurityCheckServiceTest {
 
         // Verify secret snippet / message NEVER reached PromptPipeline
         ArgumentCaptor<PromptInput> promptCaptor = ArgumentCaptor.forClass(PromptInput.class);
-        verify(promptPipeline, org.mockito.Mockito.times(2)).complete(promptCaptor.capture());
+        verify(promptPipeline).complete(promptCaptor.capture());
 
-        PromptInput secretPrompt = promptCaptor.getAllValues().get(0);
-        assertThat(secretPrompt.modelRoute()).isEqualTo("security-explain");
-        assertThat(secretPrompt.forgeContent()).contains("gitlab-pat", "src/App.java", "1");
-        assertThat(secretPrompt.forgeContent()).doesNotContain("glpat-SECRET1234567890", "Secret ", "detected");
-
-        PromptInput vulnPrompt = promptCaptor.getAllValues().get(1);
-        assertThat(vulnPrompt.modelRoute()).isEqualTo("security-explain");
-        assertThat(vulnPrompt.forgeContent()).contains("java.sql.injection", "Unsanitized SQL query");
+        PromptInput batchPrompt = promptCaptor.getValue();
+        assertThat(batchPrompt.modelRoute()).isEqualTo("security-explain");
+        assertThat(batchPrompt.source()).isEqualTo("security_findings");
+        assertThat(batchPrompt.forgeContent())
+                .contains("java.sql.injection", "Unsanitized SQL query")
+                .doesNotContain("gitlab-pat");
+        assertThat(batchPrompt.forgeContent())
+                .doesNotContain("glpat-SECRET1234567890", "Secret ", "detected");
 
         ArgumentCaptor<String> commentCaptor = ArgumentCaptor.forClass(String.class);
         verify(scmPort).postMergeRequestComment(eq("project"), eq("7"), commentCaptor.capture());
         String comment = commentCaptor.getValue();
         assertThat(comment).contains("<!-- willow-security-report -->");
-        assertThat(comment).contains("gitlab-pat", "java.sql.injection", "Revoke and use env var", "Use PreparedStatement");
+        assertThat(comment).contains(
+                "gitlab-pat",
+                "java.sql.injection",
+                "A secret was detected. Revoke or rotate it, then remove it from tracked files.",
+                "Use PreparedStatement");
     }
 
     @Test
@@ -176,20 +181,23 @@ class SecurityCheckServiceTest {
                         "HIGH", "src/security_test.py", 11, 11, "Raw SQL injection", false)));
         when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
                 new ModelResponse(
-                        "{\"riskExplanation\":\"Exposed token\",\"remediation\":\"Rotate it\"}",
-                        "local", "qwen", 10, 15, 0.0, 5),
-                new ModelResponse(
-                        "{\"riskExplanation\":\"SQL injection\",\"remediation\":\"Use parameters\"}",
-                        "local", "qwen", 12, 18, 0.0, 5));
+                        """
+                                {"findings":[
+                                  {"index":1,"explanation":"SQL injection. Remediation: Use parameters."}
+                                ]}
+                                """,
+                        "local", "qwen", 22, 33, 0.0, 5));
 
         assertThat(service().handle(task())).isEqualTo(RunStatus.COMPLETED);
 
         ArgumentCaptor<PromptInput> promptCaptor = ArgumentCaptor.forClass(PromptInput.class);
-        verify(promptPipeline, org.mockito.Mockito.times(2)).complete(promptCaptor.capture());
+        verify(promptPipeline).complete(promptCaptor.capture());
         assertThat(promptCaptor.getAllValues().get(0).forgeContent())
-                .contains("gitlab-pat", "generic-api-key")
-                .doesNotContain("GitLab token detected");
-        assertThat(promptCaptor.getAllValues().get(1).forgeContent())
+                .contains("python.flask.security.injection.tainted-sql-string",
+                        "python.django.security.injection.tainted-sql-string",
+                        "python.sqlalchemy.security.execute-raw-query")
+                .doesNotContain("gitlab-pat", "generic-api-key", "GitLab token detected");
+        assertThat(promptCaptor.getAllValues().getFirst().forgeContent())
                 .contains("python.flask.security.injection.tainted-sql-string",
                         "python.django.security.injection.tainted-sql-string",
                         "python.sqlalchemy.security.execute-raw-query");
@@ -199,6 +207,77 @@ class SecurityCheckServiceTest {
         String report = commentCaptor.getValue();
         assertThat(report).contains("src/Controller.java:31", "src/security_test.py:10-11");
         assertThat(report.split("\\| SEMGREP \\|", -1)).hasSize(2);
+    }
+
+    @Test
+    void acceptsSingleFindingObjectAndUsesScannerMessageForMissingBatchExplanations() {
+        when(rulesLoader.load("project")).thenReturn(new RepositoryContext("main", RepositoryRules.defaults(), ""));
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr());
+        when(scmPort.getMergeRequestDiffs("project", "7")).thenReturn(List.of());
+        when(scmPort.getMergeRequestDiscussions("project", "7")).thenReturn(List.of());
+        when(scannerPort.scanDirectory(any())).thenReturn(List.of(
+                new SecurityFinding(Scanner.GITLEAKS, "gitlab-pat", "CRITICAL",
+                        "src/Controller.java", 31, 31, "GitLab token detected", true),
+                new SecurityFinding(Scanner.SEMGREP, "sql-injection", "HIGH",
+                        "src/Repo.java", 42, 42, "SQL injection from untrusted query", false)));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
+                new ModelResponse(
+                        """
+                                {
+                                  "index":1,
+                                  "riskExplanation":"The query is vulnerable to SQL injection",
+                                  "remediation":"Use a parameterized query"
+                                }
+                                """,
+                        "local", "qwen", 20, 30, 0.0, 5));
+
+        assertThat(service().handle(task())).isEqualTo(RunStatus.COMPLETED);
+
+        ArgumentCaptor<String> commentCaptor = ArgumentCaptor.forClass(String.class);
+        verify(scmPort).postMergeRequestComment(eq("project"), eq("7"), commentCaptor.capture());
+        String report = commentCaptor.getValue();
+        assertThat(report)
+                .contains("The query is vulnerable to SQL injection **Remediation:** Use a parameterized query")
+                .contains("A secret was detected. Revoke or rotate it, then remove it from tracked files.")
+                .doesNotContain("Review the finding and apply the recommended secure-coding remediation.");
+        verify(promptPipeline).complete(any(PromptInput.class));
+    }
+
+    @Test
+    void groupsFindingsWithSameScannerSeverityAndLocationIntoOneReportRow() {
+        when(rulesLoader.load("project")).thenReturn(new RepositoryContext("main", RepositoryRules.defaults(), ""));
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr());
+        when(scmPort.getMergeRequestDiffs("project", "7")).thenReturn(List.of());
+        when(scmPort.getMergeRequestDiscussions("project", "7")).thenReturn(List.of());
+        when(scannerPort.scanDirectory(any())).thenReturn(List.of(
+                new SecurityFinding(Scanner.TRIVY, "CVE-2021-44228", "HIGH",
+                        "pom.xml", 1, 1, "Remote code execution", false),
+                new SecurityFinding(Scanner.TRIVY, "CVE-2021-45046", "HIGH",
+                        "pom.xml", 1, 1, "Denial of service", false)));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
+                new ModelResponse(
+                        """
+                                {"findings":[
+                                  {"index":0,"explanation":"Upgrade Log4j to a fixed version to address the listed advisories."}
+                                ]}
+                                """,
+                        "local", "qwen", 20, 30, 0.0, 5));
+
+        assertThat(service().handle(task())).isEqualTo(RunStatus.COMPLETED);
+
+        ArgumentCaptor<String> commentCaptor = ArgumentCaptor.forClass(String.class);
+        verify(scmPort).postMergeRequestComment(eq("project"), eq("7"), commentCaptor.capture());
+        String report = commentCaptor.getValue();
+        assertThat(report.lines().filter(line -> line.contains("| TRIVY |"))).hasSize(1);
+        assertThat(report)
+                .contains("CVE-2021-44228; CVE-2021-45046", "`pom.xml:1`",
+                        "Upgrade Log4j to a fixed version to address the listed advisories.")
+                .doesNotContain("Remote code execution. Upgrade Log4j. Denial of service.");
+
+        ArgumentCaptor<PromptInput> promptCaptor = ArgumentCaptor.forClass(PromptInput.class);
+        verify(promptPipeline).complete(promptCaptor.capture());
+        assertThat(promptCaptor.getValue().forgeContent())
+                .contains("CVE-2021-44228; CVE-2021-45046", "Remote code execution", "Denial of service");
     }
 
     @Test
