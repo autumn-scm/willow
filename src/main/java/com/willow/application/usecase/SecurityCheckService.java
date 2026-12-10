@@ -32,10 +32,12 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -122,7 +124,7 @@ public class SecurityCheckService implements WebhookTaskHandler {
         MergeRequestDetails mr = scmPort.getMergeRequest(task.projectId(), task.targetIid());
         List<DiffFile> diffs = scmPort.getMergeRequestDiffs(task.projectId(), task.targetIid());
 
-        List<SecurityFinding> findings = scanMaterializedFiles(task.projectId(), mr, diffs);
+        List<SecurityFinding> findings = deduplicateFindings(scanMaterializedFiles(task.projectId(), mr, diffs));
         List<ExplainedFinding> explainedFindings = findings.stream()
                 .map(finding -> new ExplainedFinding(finding, explainFinding(task.projectId(), finding)))
                 .toList();
@@ -223,6 +225,94 @@ public class SecurityCheckService implements WebhookTaskHandler {
         return parseExplanation(response.content());
     }
 
+    private static List<SecurityFinding> deduplicateFindings(List<SecurityFinding> findings) {
+        List<SecurityFinding> result = new ArrayList<>();
+        for (SecurityFinding finding : findings) {
+            int duplicateIndex = -1;
+            for (int i = 0; i < result.size(); i++) {
+                if (sameFinding(result.get(i), finding)) {
+                    duplicateIndex = i;
+                    break;
+                }
+            }
+            if (duplicateIndex < 0) {
+                result.add(finding);
+            } else {
+                result.set(duplicateIndex, mergeFindings(result.get(duplicateIndex), finding));
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    private static boolean sameFinding(SecurityFinding first, SecurityFinding second) {
+        if (first.scanner() != second.scanner()
+                || !Objects.equals(first.filePath(), second.filePath())
+                || !findingFamily(first).equals(findingFamily(second))) {
+            return false;
+        }
+        if (first.scanner() == SecurityFinding.Scanner.GITLEAKS) {
+            return first.startLine() == second.startLine() && first.endLine() == second.endLine();
+        }
+        if (first.scanner() == SecurityFinding.Scanner.SEMGREP
+                && "sql-injection".equals(findingFamily(first))) {
+            return second.startLine() <= first.endLine() + 1
+                    && first.startLine() <= second.endLine() + 1;
+        }
+        return first.startLine() == second.startLine() && first.endLine() == second.endLine();
+    }
+
+    private static String findingFamily(SecurityFinding finding) {
+        if (finding.scanner() == SecurityFinding.Scanner.GITLEAKS) {
+            return "secret";
+        }
+        if (finding.scanner() == SecurityFinding.Scanner.SEMGREP) {
+            String description = (finding.ruleId() + " " + finding.message()).toLowerCase(Locale.ROOT);
+            if (description.contains("sql")
+                    && (description.contains("inject") || description.contains("raw query"))) {
+                return "sql-injection";
+            }
+        }
+        return finding.ruleId();
+    }
+
+    private static SecurityFinding mergeFindings(SecurityFinding first, SecurityFinding second) {
+        Set<String> ruleIds = new LinkedHashSet<>(List.of(first.ruleId().split("; ")));
+        ruleIds.addAll(List.of(second.ruleId().split("; ")));
+        Set<String> messages = new LinkedHashSet<>();
+        if (first.message() != null && !first.message().isBlank()) {
+            messages.add(first.message());
+        }
+        if (second.message() != null && !second.message().isBlank()) {
+            messages.add(second.message());
+        }
+        return new SecurityFinding(
+                first.scanner(),
+                String.join("; ", ruleIds),
+                higherSeverity(first.severity(), second.severity()),
+                first.filePath(),
+                Math.min(first.startLine(), second.startLine()),
+                Math.max(first.endLine(), second.endLine()),
+                String.join(" ", messages),
+                first.isSecret() || second.isSecret());
+    }
+
+    private static String higherSeverity(String first, String second) {
+        return severityRank(second) > severityRank(first) ? second : first;
+    }
+
+    private static int severityRank(String severity) {
+        if (severity == null) {
+            return 0;
+        }
+        return switch (severity.toUpperCase(Locale.ROOT)) {
+            case "CRITICAL" -> 4;
+            case "HIGH" -> 3;
+            case "MEDIUM" -> 2;
+            case "LOW" -> 1;
+            default -> 0;
+        };
+    }
+
     private String buildFindingPayload(SecurityFinding finding) {
         Map<String, Object> payload = new LinkedHashMap<>();
         if (finding.isSecret()) {
@@ -295,7 +385,8 @@ public class SecurityCheckService implements WebhookTaskHandler {
         for (ExplainedFinding entry : findings) {
             SecurityFinding finding = entry.finding();
             String location = (finding.filePath() == null ? "" : finding.filePath())
-                    + ":" + finding.startLine();
+                    + ":" + finding.startLine()
+                    + (finding.endLine() > finding.startLine() ? "-" + finding.endLine() : "");
             sb.append("| ")
                     .append(escapeCell(finding.scanner().name())).append(" | ")
                     .append(escapeCell(finding.severity())).append(" | ")

@@ -158,6 +158,50 @@ class SecurityCheckServiceTest {
     }
 
     @Test
+    void consolidatesOverlappingScannerRulesForTheSameFinding() {
+        when(rulesLoader.load("project")).thenReturn(new RepositoryContext("main", RepositoryRules.defaults(), ""));
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr());
+        when(scmPort.getMergeRequestDiffs("project", "7")).thenReturn(List.of());
+        when(scmPort.getMergeRequestDiscussions("project", "7")).thenReturn(List.of());
+        when(scannerPort.scanDirectory(any())).thenReturn(List.of(
+                new SecurityFinding(Scanner.GITLEAKS, "gitlab-pat", "CRITICAL",
+                        "src/Controller.java", 31, 31, "GitLab token detected", true),
+                new SecurityFinding(Scanner.GITLEAKS, "generic-api-key", "CRITICAL",
+                        "src/Controller.java", 31, 31, "Generic API key detected", true),
+                new SecurityFinding(Scanner.SEMGREP, "python.flask.security.injection.tainted-sql-string",
+                        "HIGH", "src/security_test.py", 10, 10, "SQL injection via string construction", false),
+                new SecurityFinding(Scanner.SEMGREP, "python.django.security.injection.tainted-sql-string",
+                        "HIGH", "src/security_test.py", 10, 10, "SQL injection via tainted string", false),
+                new SecurityFinding(Scanner.SEMGREP, "python.sqlalchemy.security.execute-raw-query",
+                        "HIGH", "src/security_test.py", 11, 11, "Raw SQL injection", false)));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
+                new ModelResponse(
+                        "{\"riskExplanation\":\"Exposed token\",\"remediation\":\"Rotate it\"}",
+                        "local", "qwen", 10, 15, 0.0, 5),
+                new ModelResponse(
+                        "{\"riskExplanation\":\"SQL injection\",\"remediation\":\"Use parameters\"}",
+                        "local", "qwen", 12, 18, 0.0, 5));
+
+        assertThat(service().handle(task())).isEqualTo(RunStatus.COMPLETED);
+
+        ArgumentCaptor<PromptInput> promptCaptor = ArgumentCaptor.forClass(PromptInput.class);
+        verify(promptPipeline, org.mockito.Mockito.times(2)).complete(promptCaptor.capture());
+        assertThat(promptCaptor.getAllValues().get(0).forgeContent())
+                .contains("gitlab-pat", "generic-api-key")
+                .doesNotContain("GitLab token detected");
+        assertThat(promptCaptor.getAllValues().get(1).forgeContent())
+                .contains("python.flask.security.injection.tainted-sql-string",
+                        "python.django.security.injection.tainted-sql-string",
+                        "python.sqlalchemy.security.execute-raw-query");
+
+        ArgumentCaptor<String> commentCaptor = ArgumentCaptor.forClass(String.class);
+        verify(scmPort).postMergeRequestComment(eq("project"), eq("7"), commentCaptor.capture());
+        String report = commentCaptor.getValue();
+        assertThat(report).contains("src/Controller.java:31", "src/security_test.py:10-11");
+        assertThat(report.split("\\| SEMGREP \\|", -1)).hasSize(2);
+    }
+
+    @Test
     void deletesTempDirEvenWhenScannerThrows() throws Exception {
         when(rulesLoader.load("project")).thenReturn(new RepositoryContext("main", RepositoryRules.defaults(), ""));
         when(scmPort.getMergeRequest("project", "7")).thenReturn(mr());

@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -101,7 +102,8 @@ class CliSecurityScannerAdapterTest {
         assertThat(capturedCommands.get(1)).containsExactly(
                 "semgrep-bin", "scan", "--config", "auto", "--json", ".");
         assertThat(capturedCommands.get(2)).containsExactly(
-                "trivy-bin", "fs", "--format", "json", "--scanners", "vuln,license", ".");
+                "trivy-bin", "fs", "--offline-scan", "--format", "json",
+                "--scanners", "vuln,license", ".");
 
         assertThat(findings).hasSize(4);
 
@@ -169,5 +171,30 @@ class CliSecurityScannerAdapterTest {
             assertThat(finding.scanner()).isEqualTo(Scanner.TRIVY);
             assertThat(finding.ruleId()).isEqualTo("CVE-2025-1111");
         });
+    }
+
+    @Test
+    void doesNotTreatTrivyErrorOutputAsSuccessfulFindings() {
+        CliSecurityScannerAdapter adapter = new CliSecurityScannerAdapter(
+                new ScannerProperties("semgrep", "gitleaks", "trivy", 30),
+                new ObjectMapper(),
+                (command, workingDir, timeout) -> {
+                    if ("gitleaks".equals(command.getFirst())) {
+                        Path report = Path.of(command.get(command.indexOf("--report-path") + 1));
+                        Files.writeString(report, "[]");
+                        return new CliSecurityScannerAdapter.CommandResult(0, "", "");
+                    }
+                    if ("semgrep".equals(command.getFirst())) {
+                        return new CliSecurityScannerAdapter.CommandResult(0, "{\"results\":[]}", "");
+                    }
+                    return new CliSecurityScannerAdapter.CommandResult(1, """
+                            {"Results":[{"Target":"package-lock.json","Vulnerabilities":[{
+                              "VulnerabilityID":"CVE-2025-9999","PkgName":"lodash",
+                              "InstalledVersion":"4.17.15","Severity":"HIGH"
+                            }]}]}
+                            """, "remote Maven repositories returned 429 Too Many Requests");
+                });
+
+        assertThat(adapter.scanDirectory(tempDir)).isEmpty();
     }
 }

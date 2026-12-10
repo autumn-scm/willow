@@ -44,7 +44,9 @@ The model routes and token prices are configured in `src/main/resources/applicat
 ## Run with Docker
 
 Docker Compose builds a Java 25 image that includes Semgrep, Gitleaks, and Trivy for
-security checks. The SQLite database is stored in the persistent `willow-data` volume.
+security checks. Trivy uses offline dependency resolution to avoid external package
+repository lookups; its vulnerability database still needs internet access to refresh.
+The SQLite database is stored in the persistent `willow-data` volume.
 
 1. Copy `.env.example` to `.env` and set the GitLab credentials and webhook signing
    token. Keep `.env` private; Compose passes its values to the container.

@@ -105,17 +105,28 @@ public class CliSecurityScannerAdapter implements SecurityScannerPort {
 
     private List<SecurityFinding> runTrivy(Path targetDir) {
         List<String> command = List.of(
-                properties.trivyBin(), "fs", "--format", "json", "--scanners", "vuln,license", ".");
+                properties.trivyBin(), "fs", "--offline-scan", "--format", "json",
+                "--scanners", "vuln,license", ".");
         CommandResult result = executeSafely("trivy", command, targetDir);
-        if (result == null || (result.exitCode() != 0 && result.exitCode() != 1)) {
-            if (result != null) {
-                LOGGER.warn("Trivy exited with unexpected code {}: {}", result.exitCode(), result.stderr());
-            }
+        if (result == null) {
+            return List.of();
+        }
+        if (result.exitCode() != 0) {
+            LOGGER.warn("Trivy scan failed: exitCode={}, stderr={}",
+                    result.exitCode(), summarizeDiagnostic(result.stderr()));
             return List.of();
         }
         List<SecurityFinding> findings = parseTrivyJson(result.stdout());
         LOGGER.info("Trivy completed: exitCode={}, findings={}", result.exitCode(), findings.size());
         return findings;
+    }
+
+    private static String summarizeDiagnostic(String diagnostic) {
+        if (diagnostic == null || diagnostic.isBlank()) {
+            return "<empty>";
+        }
+        String trimmed = diagnostic.trim();
+        return trimmed.length() <= 1000 ? trimmed : trimmed.substring(0, 1000) + "...";
     }
 
     private CommandResult executeSafely(String scannerName, List<String> command, Path targetDir) {
