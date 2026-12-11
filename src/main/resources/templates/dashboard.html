@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Willow Observability</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        margin: 0;
+        background: #f4f7f8;
+        color: #17232a;
+      }
+      main {
+        max-width: 1100px;
+        margin: 0 auto;
+        padding: 24px;
+      }
+      .cards {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+        gap: 12px;
+      }
+      .card,
+      table {
+        background: white;
+        border: 1px solid #dce5e8;
+        border-radius: 8px;
+      }
+      .card {
+        padding: 16px;
+      }
+      .card strong {
+        display: block;
+        font-size: 1.55rem;
+        margin-top: 8px;
+      }
+      section {
+        margin-top: 20px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+      }
+      .weekly-chart {
+        display: flex;
+        align-items: flex-end;
+        gap: 8px;
+        min-height: 190px;
+        padding: 16px 8px 0;
+        overflow-x: auto;
+        border-bottom: 1px solid #9aabb2;
+        background: white;
+        border-radius: 8px 8px 0 0;
+      }
+      .week-column {
+        flex: 1;
+        min-width: 52px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 5px;
+      }
+      .week-plot {
+        height: 120px;
+        width: 100%;
+        display: flex;
+        align-items: flex-end;
+        justify-content: center;
+      }
+      .week-bar {
+        width: min(42px, 85%);
+        min-height: 2px;
+        background: #17836b;
+        border-radius: 4px 4px 0 0;
+      }
+      .week-label,
+      .week-value {
+        font-size: 0.75rem;
+        text-align: center;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 10px;
+        border-bottom: 1px solid #e8edef;
+      }
+      form {
+        margin: 12px 0 20px;
+        display: flex;
+        align-items: flex-end;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+      .filter {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .filter label {
+        font-weight: 600;
+      }
+      input {
+        padding: 8px;
+        min-width: 180px;
+      }
+      button {
+        padding: 9px 14px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Willow observability</h1>
+      <form method="get" action="/dashboard">
+        <div class="filter">
+          <label for="projectId">GitLab project ID</label>
+          <input
+            id="projectId"
+            name="projectId"
+            th:value="${projectId}"
+            placeholder="All projects"
+          />
+        </div>
+        <div class="filter">
+          <label for="weeks">Reporting period (weeks)</label>
+          <input
+            id="weeks"
+            name="weeks"
+            type="number"
+            min="1"
+            max="52"
+            th:value="${weeks}"
+          />
+        </div>
+        <button type="submit">Update dashboard</button>
+      </form>
+
+      <div class="cards">
+        <div class="card">
+          Triage accuracy<strong
+            th:text="${#numbers.formatDecimal(summary.kpis.triageAccuracyPercent, 1, 2) + '%'}"
+            >0%</strong
+          >
+        </div>
+        <div class="card">
+          Review usefulness<strong
+            th:text="${#numbers.formatDecimal(summary.kpis.reviewUsefulnessPercent, 1, 2) + '%'}"
+            >0%</strong
+          >
+        </div>
+        <div class="card">
+          Fix rate<strong
+            th:text="${#numbers.formatDecimal(summary.kpis.fixRatePercent, 1, 2) + '%'}"
+            >0%</strong
+          >
+        </div>
+        <div class="card">
+          Cost / merged fix<strong
+            th:text="${'€' + #numbers.formatDecimal(summary.kpis.costPerMergedFixEur, 1, 4)}"
+            >€0</strong
+          >
+        </div>
+        <div class="card">
+          Guardrail redactions<strong
+            th:text="${summary.kpis.guardrailRedactions}"
+            >0</strong
+          >
+        </div>
+        <div class="card">
+          Gitleaks leaks<strong th:text="${summary.kpis.gitleaksLeakedSecrets}"
+            >0</strong
+          >
+        </div>
+      </div>
+
+      <section>
+        <h2>Weekly cost trend</h2>
+        <p>
+          Each bar shows total AI cost in EUR for that week. The tallest bar is
+          100% of the chart scale.
+        </p>
+        <div class="weekly-chart" role="img" aria-label="Weekly AI cost trend">
+          <div class="week-column" th:each="week : ${summary.weeklyCosts}">
+            <span
+              class="week-value"
+              th:text="${'€' + #numbers.formatDecimal(week.costEur, 1, 2)}"
+              >€0.00</span
+            >
+            <div class="week-plot">
+              <div
+                class="week-bar"
+                th:style="'height:' + ${week.costPercent} + '%'"
+                th:title="${week.week + ': €' + week.costEur}"
+              ></div>
+            </div>
+            <span class="week-label" th:text="${week.week}">2026-W01</span>
+          </div>
+        </div>
+
+        <h3>Weekly cost and token usage</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>ISO week</th>
+              <th>Cost (EUR)</th>
+              <th>Input tokens</th>
+              <th>Output tokens</th>
+              <th>Runs</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr th:each="week : ${summary.weeklyCosts}">
+              <td th:text="${week.week}"></td>
+              <td
+                th:text="${'€' + #numbers.formatDecimal(week.costEur, 1, 4)}"
+              ></td>
+              <td th:text="${week.tokensInput}"></td>
+              <td th:text="${week.tokensOutput}"></td>
+              <td th:text="${week.runs}"></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>Cost and KPIs by project and week</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Project ID</th>
+              <th>ISO week</th>
+              <th>Cost (EUR)</th>
+              <th>Runs</th>
+              <th>Completed</th>
+              <th>Failed / over budget</th>
+              <th>Triage overrides</th>
+              <th>Comments resolved / dismissed</th>
+              <th>MRs merged</th>
+              <th>Guardrail redactions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr th:each="row : ${summary.projectWeekly}">
+              <td th:text="${row.projectId}"></td>
+              <td th:text="${row.week}"></td>
+              <td
+                th:text="${'€' + #numbers.formatDecimal(row.costEur, 1, 4)}"
+              ></td>
+              <td th:text="${row.runs}"></td>
+              <td th:text="${row.completedRuns}"></td>
+              <td th:text="${row.failedRuns}"></td>
+              <td th:text="${row.triageOverrides}"></td>
+              <td
+                th:text="${row.commentsResolved + ' / ' + row.commentsDismissed}"
+              ></td>
+              <td th:text="${row.mergedMergeRequests}"></td>
+              <td th:text="${row.guardrailRedactions}"></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>Cost and KPIs by merge request and week</h2>
+        <p>
+          Merge-request IDs are project-scoped; use both columns to identify an
+          MR.
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th>Project ID</th>
+              <th>MR IID</th>
+              <th>ISO week</th>
+              <th>Cost (EUR)</th>
+              <th>Runs</th>
+              <th>Completed</th>
+              <th>Failed / over budget</th>
+              <th>Comments resolved / dismissed</th>
+              <th>Merged</th>
+              <th>Gitleaks leaks</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr th:each="row : ${summary.mergeRequestWeekly}">
+              <td th:text="${row.projectId}"></td>
+              <td th:text="${row.mergeRequestIid}"></td>
+              <td th:text="${row.week}"></td>
+              <td
+                th:text="${'€' + #numbers.formatDecimal(row.costEur, 1, 4)}"
+              ></td>
+              <td th:text="${row.runs}"></td>
+              <td th:text="${row.completedRuns}"></td>
+              <td th:text="${row.failedRuns}"></td>
+              <td
+                th:text="${row.commentsResolved + ' / ' + row.commentsDismissed}"
+              ></td>
+              <td th:text="${row.merged}"></td>
+              <td th:text="${row.guardrailRedactions}"></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>Runs by use case</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Use case</th>
+              <th>Runs</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr th:each="row : ${summary.runsByUseCase}">
+              <td th:text="${row.name}"></td>
+              <td th:text="${row.count}"></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>Runs by status</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Status</th>
+              <th>Runs</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr th:each="row : ${summary.runsByStatus}">
+              <td th:text="${row.name}"></td>
+              <td th:text="${row.count}"></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+    </main>
+  </body>
+</html>

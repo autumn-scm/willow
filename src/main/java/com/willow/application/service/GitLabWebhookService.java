@@ -1,6 +1,7 @@
 package com.willow.application.service;
 
 import com.willow.application.port.in.WebhookIngestionUseCase;
+import com.willow.application.port.out.KpiFeedbackPort;
 import com.willow.application.port.out.WebhookTaskDispatchPort;
 import com.willow.domain.model.RunStatus;
 import com.willow.domain.model.UseCaseType;
@@ -33,6 +34,7 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
     private final String botUsername;
     private final BotIdentity botIdentity;
     private final Pattern botMention;
+    private final KpiFeedbackPort kpiFeedbackPort;
 
     public GitLabWebhookService(
             WebhookDeduplicationPort deduplicationPort,
@@ -40,8 +42,20 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
             List<WebhookTaskHandler> handlers,
             BotIdentity botIdentity,
             @Value("${willow.security.bot-username:}") String botUsername) {
+        this(deduplicationPort, dispatchPort, handlers, botIdentity, botUsername, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public GitLabWebhookService(
+            WebhookDeduplicationPort deduplicationPort,
+            WebhookTaskDispatchPort dispatchPort,
+            List<WebhookTaskHandler> handlers,
+            BotIdentity botIdentity,
+            @Value("${willow.security.bot-username:}") String botUsername,
+            KpiFeedbackPort kpiFeedbackPort) {
         this.deduplicationPort = deduplicationPort;
         this.dispatchPort = dispatchPort;
+        this.kpiFeedbackPort = kpiFeedbackPort;
         this.handlers = handlers.stream().collect(Collectors.toUnmodifiableMap(
                 handler -> handler.useCase(),
                 handler -> handler));
@@ -65,6 +79,7 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
                     event.eventType(), event.projectId(), event.username());
             return WebhookIngestionResult.IGNORED;
         }
+        recordKpiFeedback(event);
 
         List<RoutedTask> routedTasks = route(event).stream()
                 .filter(routedTask -> {
@@ -131,6 +146,30 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
             throw new IllegalStateException("No webhook handler registered for " + task.useCase());
         }
         return handler.handle(task);
+    }
+
+    private void recordKpiFeedback(GitLabWebhookEvent event) {
+        if (kpiFeedbackPort == null || event.projectId() == null) {
+            return;
+        }
+        if ("Issue Hook".equalsIgnoreCase(event.eventType())
+                && "update".equalsIgnoreCase(event.action())
+                && event.labelsChangePresent()) {
+            for (String removedLabel : event.previousLabels()) {
+                if (!containsLabel(event.labels(), removedLabel)
+                        && (removedLabel.toLowerCase(Locale.ROOT).startsWith("team::")
+                        || removedLabel.toLowerCase(Locale.ROOT).startsWith("priority::"))) {
+                    kpiFeedbackPort.record(event.projectId(), event.issueIid(),
+                            "TRIAGE_OVERRIDDEN", 1.0, removedLabel);
+                }
+            }
+        }
+        if ("Merge Request Hook".equalsIgnoreCase(event.eventType())
+                && "merge".equalsIgnoreCase(event.action())
+                && event.mergeRequestIid() != null) {
+            kpiFeedbackPort.record(event.projectId(), event.mergeRequestIid(),
+                    "MR_MERGED", 1.0, null);
+        }
     }
 
     private List<RoutedTask> route(GitLabWebhookEvent event) {

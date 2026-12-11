@@ -13,6 +13,20 @@ spring:
             maximum-pool-size: 4 # SQLite allows 1 writer at a time; keep pool small with busy_timeout
     flyway:
         enabled: true
+management:
+    endpoints:
+        web:
+            exposure:
+                include: health,info,prometheus
+    prometheus:
+        metrics:
+            export:
+                enabled: true
+    otlp:
+        metrics:
+            export:
+                enabled: ${OTLP_METRICS_ENABLED:false}
+                url: ${OTLP_METRICS_URL:http://localhost:4318/v1/metrics}
 
 willow:
     identity:

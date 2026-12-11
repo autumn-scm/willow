@@ -10,6 +10,9 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Timer;
 
 import java.util.Comparator;
 import java.util.Locale;
@@ -31,13 +34,24 @@ public class AtomicTaskDispatcher implements WebhookTaskDispatchPort {
     private final int maxTokensPerJob;
     private final double maxCostEurPerJob;
     private final ConcurrentHashMap<String, ReentrantLock> locks = new ConcurrentHashMap<>();
+    private final MeterRegistry meterRegistry;
 
     public AtomicTaskDispatcher(
             @Qualifier("willowVirtualThreadExecutor") ExecutorService executor,
             JdbcClient jdbcClient,
             org.springframework.core.env.Environment environment) {
+        this(executor, jdbcClient, environment, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public AtomicTaskDispatcher(
+            @Qualifier("willowVirtualThreadExecutor") ExecutorService executor,
+            JdbcClient jdbcClient,
+            org.springframework.core.env.Environment environment,
+            MeterRegistry meterRegistry) {
         this.executor = executor;
         this.jdbcClient = jdbcClient;
+        this.meterRegistry = meterRegistry;
         this.maxTokensPerJob = environment.getProperty("willow.budgets.default-max-tokens-per-job", Integer.class, 32_000);
         this.maxCostEurPerJob = environment.getProperty("willow.budgets.default-max-cost-eur-per-job", Double.class, 0.25);
         if (maxTokensPerJob < 0 || !Double.isFinite(maxCostEurPerJob) || maxCostEurPerJob < 0.0) {
@@ -89,6 +103,7 @@ public class AtomicTaskDispatcher implements WebhookTaskDispatchPort {
         } finally {
             lock.unlock();
             long durationMs = Math.max(0, (System.nanoTime() - startedAt) / 1_000_000);
+            recordMetrics(task, status, budget, durationMs);
             if (status == RunStatus.COMPLETED || status == RunStatus.SKIPPED) {
                 LOGGER.info("Finished task: useCase={}, projectId={}, target={}:{}, status={}, models={}, tokens={}/{}, costEur={}, durationMs={}",
                         task.useCase(), task.projectId(), task.targetType(), task.targetIid(), status,
@@ -102,6 +117,37 @@ public class AtomicTaskDispatcher implements WebhookTaskDispatchPort {
                         task.useCase(), task.projectId(), task.targetIid(), exception);
             }
         }
+    }
+
+    private void recordMetrics(WebhookTask task, RunStatus status, RunBudgetContext budget, long durationMs) {
+        if (meterRegistry == null) {
+            return;
+        }
+        Counter.builder("willow.job.runs")
+                .tag("use_case", task.useCase().name())
+                .tag("status", status.name())
+                .tag("project_id", task.projectId())
+                .register(meterRegistry)
+                .increment();
+        Counter.builder("willow.job.tokens")
+                .tag("direction", "input")
+                .tag("use_case", task.useCase().name())
+                .register(meterRegistry)
+                .increment(budget.tokensInput());
+        Counter.builder("willow.job.tokens")
+                .tag("direction", "output")
+                .tag("use_case", task.useCase().name())
+                .register(meterRegistry)
+                .increment(budget.tokensOutput());
+        Counter.builder("willow.job.cost.eur")
+                .tag("use_case", task.useCase().name())
+                .register(meterRegistry)
+                .increment(budget.costEur());
+        Timer.builder("willow.job.duration")
+                .tag("use_case", task.useCase().name())
+                .tag("status", status.name())
+                .register(meterRegistry)
+                .record(java.time.Duration.ofMillis(durationMs));
     }
 
     private static String formatModelsUsed(RunBudgetContext budget) {
