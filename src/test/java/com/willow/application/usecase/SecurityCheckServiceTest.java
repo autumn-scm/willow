@@ -61,7 +61,7 @@ class SecurityCheckServiceTest {
                 new RepositoryRules(
                         1,
                         new RepositoryRules.EnabledUseCases(true, true, true, true, true, false),
-                        null, null, null, null, null, null),
+                        null, null, null, null),
                 ""));
 
         assertThat(service().handle(task())).isEqualTo(RunStatus.SKIPPED);

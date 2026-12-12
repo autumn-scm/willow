@@ -39,12 +39,6 @@ class MilestoneM3Test {
                   comment_fix: true
                   pipeline_fix: true
                   security_check: true
-                budgets:
-                  max_cost_eur_per_job: 0.4
-                models:
-                  triage: local-ollama
-                  mr_review: review-standard
-                  fixing: fixing
                 triage:
                   default_team_label: team::payments
                   acceptance_criteria_heading: "## Criteria"
@@ -69,7 +63,6 @@ class MilestoneM3Test {
                   forbidden_imports:
                     - pattern: java.util.Date
                       reason: Use java.time
-                  forbidden_licenses: [GPL-3.0]
                 """));
         when(scmPort.getFileContent("project", "AGENTS.md", "main")).thenReturn(Optional.of("Guidelines"));
         MutableClock clock = new MutableClock();
@@ -80,7 +73,6 @@ class MilestoneM3Test {
 
         assertThat(context).isSameAs(cached);
         assertThat(context.rules().enabledUseCases().triage()).isFalse();
-        assertThat(context.rules().budgets().maxCostEurPerJob()).isEqualTo(0.4);
         assertThat(context.rules().triage().rules()).hasSize(1);
         assertThat(context.rules().conventions().forbiddenImports().getFirst().pattern())
                 .isEqualTo("java.util.Date");
@@ -102,7 +94,6 @@ class MilestoneM3Test {
         RepositoryContext context = new RulesLoaderService(scmPort).load("project");
 
         assertThat(context.rules().enabledUseCases().mrReview()).isTrue();
-        assertThat(context.rules().budgets().maxCostEurPerJob()).isEqualTo(0.25);
         assertThat(context.agentsMd()).isEmpty();
     }
 
@@ -112,6 +103,25 @@ class MilestoneM3Test {
         when(scmPort.getDefaultBranch("project")).thenReturn("main");
         when(scmPort.getFileContent("project", ".autumn/rules.yaml", "main"))
                 .thenReturn(Optional.of("version: 2"));
+        when(scmPort.getFileContent("project", "AGENTS.md", "main")).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> new RulesLoaderService(scmPort).load("project"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(".autumn/rules.yaml");
+    }
+
+    @Test
+    void rulesLoaderRejectsUnsupportedRepositorySettings() {
+        ScmPort scmPort = mock(ScmPort.class);
+        when(scmPort.getDefaultBranch("project")).thenReturn("main");
+        when(scmPort.getFileContent("project", ".autumn/rules.yaml", "main"))
+                .thenReturn(Optional.of("""
+                        version: 1
+                        budgets:
+                          max_cost_eur_per_job: 0.4
+                        models:
+                          triage: local-ollama
+                        """));
         when(scmPort.getFileContent("project", "AGENTS.md", "main")).thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> new RulesLoaderService(scmPort).load("project"))

@@ -303,10 +303,9 @@ class FixerServiceTest {
                 List.of("willow::ready"), "opened", "issue-url"));
         when(scmPort.hasOpenIssueFixMergeRequest("project", "willow/issue-42-")).thenReturn(false);
         when(rulesLoader.load("project")).thenReturn(new RepositoryContext("main",
-                new RepositoryRules(1, null, null, null, null, null, null,
+                new RepositoryRules(1, null, null, null, null,
                         new RepositoryRules.Conventions(List.of(
-                                new RepositoryRules.ForbiddenImport("sun.misc.Unsafe", "Use VarHandle.")),
-                                List.of())),
+                                new RepositoryRules.ForbiddenImport("sun.misc.Unsafe", "Use VarHandle.")))),
                 ""));
         when(promptPipeline.complete(any(PromptInput.class))).thenReturn(new ModelResponse("""
                 {"changes":[{"filePath":"Parser.java","action":"CREATE",

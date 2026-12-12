@@ -5,8 +5,6 @@ import java.util.List;
 public record RepositoryRules(
         int version,
         EnabledUseCases enabledUseCases,
-        Budgets budgets,
-        Models models,
         Triage triage,
         Review review,
         RiskRules riskRules,
@@ -17,11 +15,6 @@ public record RepositoryRules(
             throw new IllegalArgumentException("Unsupported repository rules version: " + version);
         }
         enabledUseCases = enabledUseCases == null ? EnabledUseCases.defaults() : enabledUseCases;
-        budgets = budgets == null ? new Budgets(0.25) : budgets;
-        if (!Double.isFinite(budgets.maxCostEurPerJob()) || budgets.maxCostEurPerJob() <= 0) {
-            throw new IllegalArgumentException("budgets.max_cost_eur_per_job must be positive and finite");
-        }
-        models = models == null ? new Models("local-ollama", "review-standard", "fixing") : models;
         triage = triage == null ? Triage.defaults() : triage;
         review = review == null ? Review.defaults() : review;
         riskRules = riskRules == null ? RiskRules.defaults() : riskRules;
@@ -29,7 +22,7 @@ public record RepositoryRules(
     }
 
     public static RepositoryRules defaults() {
-        return new RepositoryRules(1, null, null, null, null, null, null, null);
+        return new RepositoryRules(1, null, null, null, null, null);
     }
 
     public record EnabledUseCases(
@@ -44,10 +37,6 @@ public record RepositoryRules(
             return new EnabledUseCases(true, true, true, true, true, true);
         }
     }
-
-    public record Budgets(double maxCostEurPerJob) {}
-
-    public record Models(String triage, String mrReview, String fixing) {}
 
     public record Triage(
             String defaultTeamLabel,
@@ -115,14 +104,13 @@ public record RepositoryRules(
         }
     }
 
-    public record Conventions(List<ForbiddenImport> forbiddenImports, List<String> forbiddenLicenses) {
+    public record Conventions(List<ForbiddenImport> forbiddenImports) {
         public Conventions {
             forbiddenImports = forbiddenImports == null ? List.of() : List.copyOf(forbiddenImports);
-            forbiddenLicenses = forbiddenLicenses == null ? List.of() : List.copyOf(forbiddenLicenses);
         }
 
         static Conventions defaults() {
-            return new Conventions(List.of(), List.of());
+            return new Conventions(List.of());
         }
     }
 

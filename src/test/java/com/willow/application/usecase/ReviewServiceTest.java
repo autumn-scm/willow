@@ -49,7 +49,7 @@ class ReviewServiceTest {
         when(scmPort.getMergeRequest("project", "7")).thenReturn(draft);
         when(scmPort.getMergeRequestDiffs("project", "7")).thenReturn(List.of());
         when(rulesLoader.load("project")).thenReturn(context(new RepositoryRules(
-                1, null, null, null, null,
+                1, null, null,
                 new RepositoryRules.Review(true, List.of(), List.of(), 8, 0.75),
                 null, null)));
 
@@ -204,10 +204,9 @@ class ReviewServiceTest {
                 List.of("**/security/**"), List.of("**/service/**"), 400, 120);
         RepositoryRules.Conventions conventions = new RepositoryRules.Conventions(
                 List.of(new RepositoryRules.ForbiddenImport(
-                        "sun.misc.Unsafe", "Use VarHandle instead.")),
-                List.of());
+                        "sun.misc.Unsafe", "Use VarHandle instead.")));
         return new RepositoryRules(
-                1, null, null, null, null,
+                1, null, null,
                 new RepositoryRules.Review(false, List.of(), List.of("**/*.md"), 8, 0.75),
                 riskRules, conventions);
     }

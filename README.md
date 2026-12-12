@@ -232,8 +232,6 @@ for non-secret application settings. Important settings include:
   The checked-in routes use Ollama and `qwen2.5-coder:3b`; change each route's
   provider/model and rates to use a different model. Configure a route's
   `costEurPer1kIn` and `costEurPer1kOut` values in EUR per 1,000 tokens.
-- `management.otlp.metrics.export` — OTLP export enablement and URL, also
-  configurable through the OTLP environment variables above.
 
 Never put production credentials directly in `application.yml`. The
 OpenAI-compatible provider is configured in the file but is not selected by the

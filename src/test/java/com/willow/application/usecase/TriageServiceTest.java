@@ -130,7 +130,7 @@ class TriageServiceTest {
 
     private void givenRules(RepositoryRules.Triage triage) {
         RepositoryRules rules = new RepositoryRules(
-                1, null, null, null, triage, null, null, null);
+                1, null, triage, null, null, null);
         when(rulesLoader.load("project")).thenReturn(new RepositoryContext("main", rules, ""));
     }
 
