@@ -21,12 +21,14 @@ import com.willow.domain.port.out.ScmPort;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -167,8 +169,10 @@ class FixerServiceTest {
 
     @Test
     void reviewCommentProposesFixInMergeRequestTargetingOriginalSourceBranch() {
+        String branchName = commentFixBranchName("discussion");
         when(rulesLoader.load("project")).thenReturn(context());
         when(scmPort.getMergeRequest("project", "7")).thenReturn(mr());
+        when(scmPort.findOpenMergeRequestIidBySourceBranch("project", branchName)).thenReturn(Optional.empty());
         when(scmPort.getMergeRequestDiscussions("project", "7")).thenReturn(List.of(
                 new DiscussionThread("discussion", "note", "alice",
                         "@willow please handle null input", "src/Parser.java", 9, false)));
@@ -178,10 +182,10 @@ class FixerServiceTest {
                 {"changes":[{"filePath":"src/Parser.java","action":"UPDATE","content":"class Parser { }"}],
                  "commitMessage":"Handle null input","explanation":"Added the null guard."}
                 """, "test", "fixer", 10, 20, 0, 1));
-        when(scmPort.commitChanges("project", "willow/comment-fix-7-note", "Handle null input",
+        when(scmPort.commitChanges("project", branchName, "Handle null input",
                 List.of(new FileChange("src/Parser.java", FileChange.Action.UPDATE, "class Parser { }"))))
                 .thenReturn("commit-sha");
-        when(scmPort.createMergeRequest("project", "willow/comment-fix-7-note", "feature",
+        when(scmPort.createMergeRequest("project", branchName, "feature",
                 "Review fix for !7",
                 "Proposed fix for a review discussion on !7.\n\nAdded the null guard.",
                 List.of("willow::automated")))
@@ -192,12 +196,13 @@ class FixerServiceTest {
 
         assertThat(service.fixReviewComment(commentTask())).isEqualTo(RunStatus.COMPLETED);
 
-        verify(scmPort).createBranch("project", "willow/comment-fix-7-note", "feature");
-        verify(scmPort).commitChanges("project", "willow/comment-fix-7-note", "Handle null input",
+        verify(scmPort).getFileContent("project", "src/Parser.java", "feature");
+        verify(scmPort).createBranch("project", branchName, "feature");
+        verify(scmPort).commitChanges("project", branchName, "Handle null input",
                 List.of(new FileChange("src/Parser.java", FileChange.Action.UPDATE, "class Parser { }")));
         verify(scmPort, never()).commitChanges("project", "feature", "Handle null input",
                 List.of(new FileChange("src/Parser.java", FileChange.Action.UPDATE, "class Parser { }")));
-        verify(scmPort).createMergeRequest("project", "willow/comment-fix-7-note", "feature",
+        verify(scmPort).createMergeRequest("project", branchName, "feature",
                 "Review fix for !7",
                 "Proposed fix for a review discussion on !7.\n\nAdded the null guard.",
                 List.of("willow::automated"));
@@ -207,9 +212,47 @@ class FixerServiceTest {
         ArgumentCaptor<PromptInput> prompt = ArgumentCaptor.forClass(PromptInput.class);
         verify(promptPipeline).complete(prompt.capture());
         assertThat(prompt.getValue().useCase()).isEqualTo(UseCaseType.COMMENT_FIX);
+        assertThat(prompt.getValue().maxOutputTokens()).isEqualTo(8_000);
         assertThat(prompt.getValue().forgeContent()).contains(
                 "@willow please handle null input", "Current file: src/Parser.java",
                 "class Parser { void parse() {} }");
+    }
+
+    @Test
+    void followUpCommentUpdatesExistingProposalForSameDiscussion() {
+        String branchName = commentFixBranchName("discussion");
+        MergeRequestDetails proposal = new MergeRequestDetails("proposal-id", "12", "project",
+                "Review fix for !7", "Proposal description", branchName, "feature", "head", "base",
+                false, "willow-bot", List.of("willow::automated"), "opened",
+                "https://gitlab.example/project/-/merge_requests/12");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr());
+        when(scmPort.findOpenMergeRequestIidBySourceBranch("project", branchName)).thenReturn(Optional.of("12"));
+        when(scmPort.getMergeRequest("project", "12")).thenReturn(proposal);
+        when(scmPort.getMergeRequestDiscussions("project", "7")).thenReturn(List.of(
+                new DiscussionThread("discussion", "note-2", "alice",
+                        "@willow also handle empty input", "src/Parser.java", 9, false)));
+        when(scmPort.getFileContent("project", "src/Parser.java", branchName))
+                .thenReturn(Optional.of("class Parser { void parse() { if (input == null) return; } }"));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(new ModelResponse("""
+                {"changes":[{"filePath":"src/Parser.java","action":"UPDATE","content":"class Parser { }"}],
+                 "commitMessage":"Handle empty input","explanation":"Added the follow-up guard."}
+                """, "test", "fixer", 10, 20, 0, 1));
+
+        WebhookTask followUp = new WebhookTask(UseCaseType.COMMENT_FIX, "project", "MERGE_REQUEST", "7",
+                "gitlab:project:mr:7",
+                Map.of("noteId", "note-2", "discussionId", "discussion",
+                        "note", "@willow also handle empty input"));
+        assertThat(service.fixReviewComment(followUp)).isEqualTo(RunStatus.COMPLETED);
+
+        verify(scmPort).getFileContent("project", "src/Parser.java", branchName);
+        verify(scmPort).commitChanges("project", branchName, "Handle empty input",
+                List.of(new FileChange("src/Parser.java", FileChange.Action.UPDATE, "class Parser { }")));
+        verify(scmPort, never()).createBranch(any(), any(), any());
+        verify(scmPort, never()).createMergeRequest(any(), any(), any(), any(), any(), any());
+        verify(scmPort).replyToDiscussion("project", "7", "discussion",
+                "Updated proposal MR !12 (https://gitlab.example/project/-/merge_requests/12): "
+                        + "Added the follow-up guard.");
     }
 
     @Test
@@ -356,5 +399,10 @@ class FixerServiceTest {
                 "gitlab:project:mr:7",
                 Map.of("noteId", "note", "discussionId", "discussion",
                         "note", "@willow please handle null input"));
+    }
+
+    private static String commentFixBranchName(String discussionId) {
+        String discussionToken = UUID.nameUUIDFromBytes(discussionId.getBytes(StandardCharsets.UTF_8)).toString();
+        return "willow/comment-fix-7-" + discussionToken;
     }
 }

@@ -29,6 +29,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -40,6 +41,7 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -197,11 +199,24 @@ public class FixerService {
                     task.projectId(), task.targetIid(), discussionId);
             return RunStatus.SKIPPED;
         }
+        String branchName = commentFixBranchName(mr.iid(), discussionId);
+        MergeRequestDetails existingProposal = scmPort
+                .findOpenMergeRequestIidBySourceBranch(task.projectId(), branchName)
+                .map(proposalIid -> scmPort.getMergeRequest(task.projectId(), proposalIid))
+                .orElse(null);
+        if (existingProposal != null
+                && (!"opened".equalsIgnoreCase(valueOrEmpty(existingProposal.state()))
+                || !branchName.equals(existingProposal.sourceBranch())
+                || !mr.sourceBranch().equals(existingProposal.targetBranch()))) {
+            throw new IllegalStateException("Existing comment-fix proposal does not match its discussion branch");
+        }
+        String fixBranch = existingProposal == null ? branchName : existingProposal.sourceBranch();
+        String fileBranch = existingProposal == null ? mr.sourceBranch() : existingProposal.sourceBranch();
         Optional<String> currentFile = scmPort.getFileContent(
-                task.projectId(), request.filePath(), mr.sourceBranch());
+                task.projectId(), request.filePath(), fileBranch);
         if (currentFile.isEmpty()) {
-            LOGGER.info("Comment fix skipped (file not found on source branch): projectId={}, mr=!{}, branch={}, file={}",
-                    task.projectId(), task.targetIid(), mr.sourceBranch(), request.filePath());
+            LOGGER.info("Comment fix skipped (file not found on context branch): projectId={}, mr=!{}, branch={}, file={}",
+                    task.projectId(), task.targetIid(), fileBranch, request.filePath());
             return RunStatus.SKIPPED;
         }
 
@@ -223,32 +238,41 @@ public class FixerService {
         if (patch.changes().stream().anyMatch(change -> !request.filePath().equals(change.filePath()))) {
             throw new IllegalArgumentException("Review-comment fixes may only change the reviewed file");
         }
-        String noteBranchIdentifier = noteId != null && noteId.matches("[A-Za-z0-9-]+")
-                ? noteId
-                : BRANCH_TIMESTAMP.format(clock.instant());
-        String branchName = botIdentity.branch("comment-fix-" + mr.iid() + "-" + noteBranchIdentifier);
-        scmPort.createBranch(task.projectId(), branchName, mr.sourceBranch());
-        scmPort.commitChanges(task.projectId(), branchName, patch.commitMessage(), patch.changes());
+        if (existingProposal == null) {
+            scmPort.createBranch(task.projectId(), branchName, mr.sourceBranch());
+        }
+        scmPort.commitChanges(task.projectId(), fixBranch, patch.commitMessage(), patch.changes());
         String explanation = patch.explanation().isBlank()
                 ? "The requested change was committed to the proposal branch."
                 : patch.explanation();
-        MergeRequestDetails proposal = scmPort.createMergeRequest(
-                task.projectId(),
-                branchName,
-                mr.sourceBranch(),
-                "Review fix for !" + mr.iid(),
-                "Proposed fix for a review discussion on !" + mr.iid() + ".\n\n" + explanation,
-                List.of(botIdentity.label("automated")));
+        MergeRequestDetails proposal = existingProposal == null
+                ? scmPort.createMergeRequest(
+                        task.projectId(),
+                        branchName,
+                        mr.sourceBranch(),
+                        "Review fix for !" + mr.iid(),
+                        "Proposed fix for a review discussion on !" + mr.iid() + ".\n\n" + explanation,
+                        List.of(botIdentity.label("automated")))
+                : existingProposal;
         String proposalReference = "!" + proposal.iid();
         if (proposal.webUrl() != null && !proposal.webUrl().isBlank()) {
             proposalReference += " (" + proposal.webUrl() + ")";
         }
         scmPort.replyToDiscussion(task.projectId(), task.targetIid(), discussionId,
-                "Opened proposal MR " + proposalReference + ": " + explanation);
-        LOGGER.info("Comment fix completed: projectId={}, mr=!{}, file={}, branch={}, proposalMr=!{}",
-                task.projectId(), mr.iid(), request.filePath(), branchName,
-                proposal == null ? "?" : proposal.iid());
+                (existingProposal == null ? "Opened" : "Updated")
+                        + " proposal MR " + proposalReference + ": " + explanation);
+        LOGGER.info("Comment fix completed: projectId={}, mr=!{}, file={}, branch={}, proposalMr=!{}, reusedProposal={}",
+                task.projectId(), mr.iid(), request.filePath(), fixBranch,
+                proposal == null ? "?" : proposal.iid(), existingProposal != null);
         return RunStatus.COMPLETED;
+    }
+
+    private String commentFixBranchName(String mrIid, String discussionId) {
+        if (discussionId == null || discussionId.isBlank()) {
+            throw new IllegalArgumentException("Review-comment discussion ID must not be blank");
+        }
+        String discussionToken = UUID.nameUUIDFromBytes(discussionId.getBytes(StandardCharsets.UTF_8)).toString();
+        return botIdentity.branch("comment-fix-" + mrIid + "-" + discussionToken);
     }
 
     public RunStatus fixPipelineFailure(
@@ -326,7 +350,7 @@ public class FixerService {
         ModelResponse response = promptPipeline.complete(new PromptInput(
                 useCase, instructions + "\n\n" + PATCH_RESPONSE_CONTRACT,
                 source, forgeContent, projectId,
-                context.agentsMd(), true, 4_000, 0.1, "fixing"));
+                context.agentsMd(), true, 8_000, 0.1, "fixing"));
         return parsePatch(response.content());
     }
 

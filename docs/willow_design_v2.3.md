@@ -503,7 +503,7 @@ Every prompt constructed by `PromptPipeline` **must** pass through `GuardrailsSe
 - **Two-Layer Deduplication (SQLite `processed_events`):**
 
 1. **Webhook Delivery ID:** Check `GITLAB:<X-Gitlab-Event-UUID>` (fallback: SHA-256 of raw request body). If already present, return `200 OK` immediately.
-2. **Semantic Action Keys:** For commit-driven MR events, also check `MR_REVIEW:<projectId>:<mrIid>:<headSha>` and `SECURITY_CHECK:<projectId>:<mrIid>:<headSha>` so simultaneous deliveries never trigger duplicate runs on the same commit. For issue fixing, use `ISSUE_FIX:<projectId>:<issueIid>`; for comment fixes, use `COMMENT_FIX:<projectId>:<mrIid>:<noteId>` when the GitLab note ID is present. These keys suppress duplicate semantic work even when GitLab sends distinct delivery IDs and are subject to the same seven-day cleanup as delivery keys.
+2. **Semantic Action Keys:** For commit-driven MR events, also check `MR_REVIEW:<projectId>:<mrIid>:<headSha>` and `SECURITY_CHECK:<projectId>:<mrIid>:<headSha>` so simultaneous deliveries never trigger duplicate runs on the same commit. For issue fixing, use `ISSUE_FIX:<projectId>:<issueIid>`; for comment fixes, use `COMMENT_FIX:<projectId>:<mrIid>:<noteId>` when the GitLab note ID is present. These keys suppress duplicate semantic work even when GitLab sends distinct delivery IDs and are subject to the same seven-day cleanup as delivery keys. Separately, comment-fix proposal branches are keyed by discussion ID so distinct mentions in one thread reuse its open proposal MR rather than opening one per note.
 
 - **Routing Rules (`X-Gitlab-Event`):**
 
@@ -608,9 +608,9 @@ Instead of storing review/security state in a local database, the bot embeds inv
 ### UC4: Fixing Review Comments (`FixerService.fixReviewComment`)
 
 1. **Trigger:** A mention of the configured bot identity or GitLab service-account username in an MR discussion thread.
-2. **Read Thread & File:** Fetch the full discussion thread (`ScmPort.getMergeRequestDiscussions`), target file content on `mr.sourceBranch()`, and `AGENTS.md`.
+2. **Read Thread & File:** Fetch the full discussion thread (`ScmPort.getMergeRequestDiscussions`) and `AGENTS.md`. Read the target file from the existing proposal branch when reusing an open proposal; otherwise read it from `mr.sourceBranch()`.
 3. **Generate Fix:** Prompt `ModelPort` (`fixing` route) with the conversation history and current file content to produce updated `FileChange` entries.
-4. **Validate & Propose:** Run forbidden-import and secret checks. Create a bot branch from `mr.sourceBranch()`, commit the change there, and open a proposal MR targeting the original source branch. Reply in the discussion thread with the proposal MR link and explanation; do not commit directly to the original source branch.
+4. **Validate & Propose:** Run forbidden-import and secret checks. Derive a stable bot branch from the MR IID and discussion ID. If an open proposal MR already uses that branch and targets `mr.sourceBranch()`, load the current file from that proposal branch and commit the follow-up there; otherwise create the branch from `mr.sourceBranch()` and open a proposal MR targeting the original source branch. Reply in the discussion thread with the opened or updated proposal MR link and explanation; do not commit directly to the original source branch.
 
 ### UC5: Pipeline Failure Fix (`PipelineFixService`)
 
