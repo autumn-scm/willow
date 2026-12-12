@@ -1,117 +1,301 @@
-# patcher
+# Willow
 
-AI-assisted development workflows on self-hosted GitLab: issue triage, issue fixing, merge request review and fixing review comments, with an isolated workspace per agent.
+Willow is a standalone Java service that automates selected software-engineering
+workflows on GitLab. It can triage issues, propose issue fixes, review merge
+requests, respond to review-comment requests, summarize failed pipelines, and
+run security scans. Jira integration is optional.
 
-Model- and platform-agnostic. Work is tracked on the [Roadmap](https://github.com/orgs/autumn-scm/projects/1) board.
+Willow is designed for self-hosted GitLab and does not require GitLab Duo, an
+external database server, or a separate worker service. It uses SQLite for
+webhook deduplication, pipeline-fix attempt counts, and run/KPI metrics. Model
+providers and routes are configurable; the checked-in defaults use local Ollama.
 
-## Adapter configuration
+## What Willow does
 
-GitLab requests use `GITLAB_BASE_URL` (defaults to `https://gitlab.com/api/v4`) and
-`GITLAB_PRIVATE_TOKEN`. Jira is optional; set `JIRA_ENABLED=true`, `JIRA_BASE_URL`,
-`JIRA_USERNAME`, and `JIRA_API_TOKEN` to enable it. Set
-`JIRA_ACCEPTANCE_CRITERIA_FIELD` when the Jira instance uses a different custom field
-(defaults to `customfield_10000`).
+- **Issue triage:** Applies repository keyword rules first, then uses a model
+  when it still needs a team classification or needs to draft acceptance
+  criteria. It adds labels and asks a human to confirm suggested criteria.
+- **Issue fixing:** An issue labeled `<bot-slug>::ready` can trigger a proposed
+  fix. Willow creates a branch and merge request; it does not merge changes.
+- **Merge request review:** Calculates a risk label, adds a summary, checks
+  configured forbidden imports, and can post AI-generated inline findings.
+- **Review-comment fixes:** A mention of the configured bot identity in an MR
+  discussion can trigger a proposed fix. Willow creates a separate branch and
+  proposal MR instead of changing the original source branch directly.
+- **Pipeline failures:** Summarizes extracted compilation/test failures. For
+  eligible Willow branches or MRs carrying the bot's `auto-fix-ci` label, it
+  can attempt a bounded fix for compilation or test failures.
+- **Security checks:** Runs Semgrep, Gitleaks, and Trivy against changed files
+  and reports findings on the MR.
+- **Optional Jira:** During MR review, can look up linked work items, retrieve
+  acceptance criteria, and link the MR.
 
-For local development, `application.yml` imports `.env` from the working directory.
-Start Willow from the repository root and use unquoted `KEY=value` entries; the file
-is parsed as Java properties, where quotes are otherwise part of the value.
+Work is dispatched asynchronously per target. Repeated webhook deliveries and
+duplicate work for the same issue, MR commit, note, or pipeline are deduplicated.
+The bot does not merge MRs automatically. LLM runs have token and EUR cost
+budgets; secrets and PII are redacted before prompts are sent, and external
+GitLab content is treated as untrusted input.
 
-The workflow identity is configurable with `WILLOW_BOT_NAME` (default `Willow`).
-Its lowercase slug controls generated labels, branch prefixes, and comment markers;
-for example, `Team Helper` uses `team-helper::ready` and
-`team-helper/issue-<iid>-<timestamp>`. Renaming changes these identifiers; existing
-labels, branches, and markers are not treated as aliases. Set `GITLAB_BOT_USERNAME`
-to the exact GitLab-generated service-account username if comment-fix requests use
-GitLab's generated mention (for example, `@project_1_bot_...`). Without it, comment
-fixing still accepts a mention of the configured identity slug, such as
-`@team-helper`. Configuring the username also filters webhooks authored by that bot.
+## Architecture
 
-Issue-fix context lookup is limited by `willow.fixer.max-context-files` in
-`src/main/resources/application.yml` (default `8`). Set it to `0` to disable
-retrieving referenced repository files; the issue description, acceptance criteria,
-and repository guidelines are still provided.
-Comment fixes are committed to a separate bot branch and proposed through a merge
-request targeting the original MR's source branch; the bot no longer writes directly
-to that branch.
-Pipeline auto-fixes also use a proposal MR: the first fix creates a branch targeting
-the failing MR's source branch, and later failed pipelines can add fixes to that same
-branch up to `willow.budgets.max-pipeline-fix-attempts` in `application.yml`.
+Willow runs as one Spring Boot service with Java 25 virtual threads. Its
+application and domain logic are separated from inbound webhook/dashboard
+controllers and outbound GitLab, Jira, model-provider, scanner, and SQLite
+adapters. Git operations use the GitLab REST API; SQLite is embedded, so no
+database server or separate job runner is required. Each webhook starts an
+atomic task, while SQLite retains deduplication, bounded pipeline-fix counts,
+and metrics across restarts.
 
-The model routes and token prices are configured in `src/main/resources/application.yml`.
-`LLM_GATEWAY_URL` and `LLM_GATEWAY_API_KEY` configure the OpenAI-compatible provider;
-`OLLAMA_BASE_URL` configures Ollama. Each route's token prices are configured directly in EUR.
+## Requirements
 
-## Run with Docker
+- Java 25 for running/building locally, or Docker with Compose for the container.
+- A GitLab instance reachable by Willow and a GitLab API token with permission
+  to read projects/issues/MRs and create the labels, comments, branches, commits,
+  and MRs required by the enabled workflows (normally the token needs GitLab's
+  `api` scope).
+- An LLM provider reachable from Willow. By default this is Ollama with
+  `qwen2.5-coder:3b`; alternatively configure an OpenAI-compatible provider.
+- For security checks, Semgrep, Gitleaks, and Trivy must be installed and on
+  `PATH` when running outside the supplied container. Docker installs them.
 
-Docker Compose builds a Java 25 image that includes Semgrep, Gitleaks, and Trivy for
-security checks. Trivy uses offline dependency resolution to avoid external package
-repository lookups; its vulnerability database still needs internet access to refresh.
-The SQLite database and Trivy's vulnerability database cache are stored in persistent
-`willow-data` and `willow-trivy-cache` volumes.
+## Quick start: local development
 
-1. Copy `.env.example` to `.env` and set the GitLab credentials and webhook signing
-   token. Keep `.env` private; Compose passes its values to the container.
-2. Build and start Willow:
+1. Copy `.env.example` to `.env`. Fill in at least `GITLAB_PRIVATE_TOKEN` and
+   one webhook authentication secret (`GITLAB_WEBHOOK_SECRET` or
+   `GITLAB_WEBHOOK_SIGNING_TOKEN`). Configure the model endpoint as needed. For
+   the default local model, install Ollama and pull it:
 
-    ```powershell
-    docker compose up --build -d
-    ```
+   ```powershell
+   ollama pull qwen2.5-coder:3b
+   ```
+
+2. Ensure Java 25 is available, then run Willow from the repository root:
+
+   ```powershell
+   .\mvnw.cmd spring-boot:run
+   ```
+
+3. Run tests with:
+
+   ```powershell
+   .\mvnw.cmd test
+   ```
+
+Spring imports `.env` as a Java properties file from the current working
+directory. Use plain `KEY=value` entries without quotes; quotes can become part
+of a property's value. Do not commit `.env` or put real credentials in
+`.env.example`.
+
+The local database defaults to `./data/willow.db`. Keep that file in persistent
+storage if its webhook-deduplication history and metrics must survive restarts.
+
+## Run with Docker Compose
+
+1. Copy `.env.example` to `.env` and configure the GitLab credentials and
+   webhook authentication described below.
+2. Build and start:
+
+   ```powershell
+   docker compose up --build -d
+   ```
 
 3. Check startup and health:
 
-    ```powershell
-    docker compose ps
-    docker compose logs -f willow
-    ```
+   ```powershell
+   docker compose ps
+   docker compose logs -f willow
+   ```
 
-Willow listens on port `8080`; configure GitLab to reach
-`https://<host>/api/webhooks/gitlab` (a public HTTPS tunnel can be used for local
-testing). Compose points Ollama at the Docker host on port `11434`; change
-`OLLAMA_BASE_URL` in `compose.yaml` if Ollama is hosted elsewhere. Semgrep rules and
-Trivy vulnerability data may need internet access when scans run.
+The container listens on port `8080`. Compose persists SQLite in the
+`willow-data` volume and Trivy's vulnerability database cache in
+`willow-trivy-cache`. It points Ollama at the Docker host's port `11434`; adjust
+`OLLAMA_BASE_URL` in `compose.yaml` if Ollama is hosted elsewhere. Trivy needs
+internet access to refresh its vulnerability database; Semgrep's automatic
+rules may also need network access.
 
-Use `docker compose down` to stop Willow without deleting its database. To remove the
-database as well, explicitly remove the `willow-data` volume.
+Stop Willow without deleting its data:
 
-## Repository triage and review rules
+```powershell
+docker compose down
+```
 
-Repositories can define their workflow rules in `.autumn/rules.yaml` on the default
-branch. See [docs/rules.md](docs/rules.md) for the issue triage rules and examples.
+Removing the `willow-data` volume deletes the SQLite database and its metrics.
+Back it up before removing the volume if you need to retain that data.
 
-## Test issue triage with a local LLM
+The image includes Java 25, Semgrep, Gitleaks, and Trivy. It runs as a
+non-root user and has a Docker health check at `/actuator/health`.
 
-1. Install [Ollama](https://ollama.com/) and pull the model selected by the `triage`
-   route in `src/main/resources/application.yml`:
+## GitLab setup
 
-    ```powershell
-    ollama pull qwen2.5-coder:3b
-    ```
+### API access
 
-2. Copy `.env.example` to `.env`. Set `GITLAB_BASE_URL` to your GitLab API root,
-   `GITLAB_PRIVATE_TOKEN` to a project access token with API access, and
-   `GITLAB_WEBHOOK_SIGNING_TOKEN` to a signing token generated in GitLab. Keep
-   `.env` local, use unquoted `KEY=value` entries, and start Willow from the
-   repository root so Spring can load it.
+Set `GITLAB_BASE_URL` to the GitLab API root (`https://gitlab.com/api/v4` for
+GitLab.com) and `GITLAB_PRIVATE_TOKEN` to a token authorized for the projects
+Willow will handle. Use the narrowest token scope and project access possible;
+the token must permit the GitLab API actions required by the workflows you
+enable.
 
-3. Start Willow. In a separate terminal, expose its local port `8080` over HTTPS
-   with a tunnel such as ngrok:
+### Webhook endpoint and authentication
 
-    ```powershell
-    .\mvnw.cmd spring-boot:run
-    ```
+Configure a project or group webhook with this URL:
 
-    In the other terminal:
+```text
+https://<willow-host>/api/webhooks/gitlab
+```
 
-    ```powershell
-    ngrok http 8080
-    ```
+The endpoint accepts GitLab JSON webhooks and validates one of these
+authentication methods:
 
-4. In GitLab, open **Settings → Webhooks**, set the URL to
-   `https://<ngrok-host>/api/webhooks/gitlab`, and enable the **Issues** trigger.
-   Set the GitLab webhook **Signing token** to the same value as
-   `GITLAB_WEBHOOK_SIGNING_TOKEN` in `.env`, then save the webhook.
+- **Signing secret:** Set `GITLAB_WEBHOOK_SIGNING_TOKEN` to the `whsec_...`
+  signing secret configured for the GitLab webhook. Willow validates the
+  standard `webhook-id`, `webhook-timestamp`, and `webhook-signature` HMAC
+  headers and rejects signatures older than five minutes.
+- **Secret token:** Set `GITLAB_WEBHOOK_SECRET` to the webhook secret token.
+  Willow compares it with the `X-Gitlab-Token` header using a
+  constant-time comparison.
 
-5. Create or edit a test issue. The service receives the webhook, fetches the issue
-   from the GitLab API, and runs deterministic triage rules first. If no rule
-   supplies a team, it calls the configured local triage model. Check the issue
-   labels, any acceptance-criteria review comment, and the application logs.
+When a webhook includes a signature header, Willow validates the signature;
+it does not fall back to the secret-token header if that signature is invalid.
+Keep webhook secrets private. Use HTTPS between GitLab and Willow.
+
+Enable the webhook event types needed for your workflows:
+
+| GitLab event | Willow behavior |
+| --- | --- |
+| Issues | Triage on issue open and relevant updates; issue fixing when the bot's `ready` label is newly applied. |
+| Merge requests | Review and security scan on open/reopen and updates that include a new revision. |
+| Comments / notes | Review-comment fix when a new MR discussion note mentions the bot identity. |
+| Pipeline events | Failure summary for failed pipelines associated with an MR or a branch that can be resolved to an open MR. |
+
+Willow ignores webhooks authored by the configured bot username. Issue label-only
+updates do not retrigger triage. Mention and ready-label values are based on
+`WILLOW_BOT_NAME`; see [Bot identity](#bot-identity-and-generated-names).
+
+For local testing, expose port `8080` through a public HTTPS tunnel and configure
+GitLab with its HTTPS URL. For example, run `ngrok http 8080` in a separate
+terminal and use the resulting URL ending in `/api/webhooks/gitlab`.
+
+## Configuration
+
+### Environment variables (`.env`)
+
+All application environment-variable placeholders are listed in
+[`.env.example`](.env.example). Defaults below match
+[`application.yml`](src/main/resources/application.yml). Blank values mean a
+feature/credential is unset unless noted.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `WILLOW_DB_PATH` | `./data/willow.db` | SQLite database file. In Compose it is set to `/data/willow.db` on the persistent volume. |
+| `WILLOW_BOT_NAME` | `Willow` | Display name and source for generated workflow identifiers. |
+| `WILLOW_TEMP_DIR` | `/tmp/willow-workspaces` | Parent directory for temporary security-scan workspaces; Compose sets this inside the container. |
+| `GITLAB_BASE_URL` | `https://gitlab.com/api/v4` | GitLab API root, including `/api/v4`. |
+| `GITLAB_PRIVATE_TOKEN` | *(empty)* | Token used for GitLab REST API requests. |
+| `GITLAB_WEBHOOK_SECRET` | *(empty)* | Optional legacy `X-Gitlab-Token` webhook secret. |
+| `GITLAB_WEBHOOK_SIGNING_TOKEN` | *(empty)* | Optional `whsec_...` key for signed GitLab webhooks. |
+| `GITLAB_BOT_USERNAME` | *(empty)* | Exact GitLab bot/service-account username. Used to filter bot-authored events and recognize generated bot mentions. |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama endpoint. In Compose, the default is overridden to `http://host.docker.internal:11434`. |
+| `LLM_GATEWAY_URL` | `https://llm-gateway.internal/v1` | Base URL for the configured OpenAI-compatible provider. |
+| `LLM_GATEWAY_API_KEY` | *(empty)* | API key for that provider, if required. |
+| `JIRA_ENABLED` | `false` | Enables optional Jira lookups and MR linking. |
+| `JIRA_BASE_URL` | *(empty)* | Jira instance URL. |
+| `JIRA_USERNAME` | *(empty)* | Jira account username/email for API authentication. |
+| `JIRA_API_TOKEN` | *(empty)* | Jira API token. |
+| `JIRA_ACCEPTANCE_CRITERIA_FIELD` | `customfield_10000` | Jira field ID used to read acceptance criteria. |
+| `JIRA_WEBHOOK_SECRET` | *(empty)* | Reserved configuration; no Jira webhook endpoint is currently exposed. |
+| `SEMGREP_BIN` | `semgrep` | Executable path/name for Semgrep. |
+| `GITLEAKS_BIN` | `gitleaks` | Executable path/name for Gitleaks. |
+| `TRIVY_BIN` | `trivy` | Executable path/name for Trivy. |
+| `OTLP_METRICS_ENABLED` | `false` | Enables OpenTelemetry Protocol (OTLP) metrics export. |
+| `OTLP_METRICS_URL` | `http://localhost:4318/v1/metrics` | OTLP metrics endpoint. |
+
+The scanner timeout can also be set in `application.yml` as
+`willow.scanners.timeout-seconds` (default `120`); scanner binaries can be
+overridden there with `willow.scanners.semgrep-bin`, `gitleaks-bin`, and
+`trivy-bin`, or through the environment variables above.
+
+### `application.yml`
+
+Edit [`src/main/resources/application.yml`](src/main/resources/application.yml)
+for non-secret application settings. Important settings include:
+
+- `willow.fixer.max-context-files` — maximum repository files fetched to
+  contextualize an issue fix (default `8`; set to `0` to disable those file
+  lookups).
+- `willow.budgets.default-max-tokens-per-job` and
+  `willow.budgets.default-max-cost-eur-per-job` — per-run LLM budgets (defaults
+  `32000` tokens and `0.25` EUR).
+- `willow.budgets.max-pipeline-fix-attempts` — maximum automatic pipeline-fix
+  attempts per MR (default `2`).
+- `willow.models.providers` and `willow.models.routing` — provider types,
+  endpoint/API key references, model names, and EUR input/output token rates.
+  The checked-in routes use Ollama and `qwen2.5-coder:3b`; change each route's
+  provider/model and rates to use a different model. Configure a route's
+  `costEurPer1kIn` and `costEurPer1kOut` values in EUR per 1,000 tokens.
+- `management.otlp.metrics.export` — OTLP export enablement and URL, also
+  configurable through the OTLP environment variables above.
+
+Never put production credentials directly in `application.yml`. The
+OpenAI-compatible provider is configured in the file but is not selected by the
+default routes.
+
+### Bot identity and generated names
+
+`WILLOW_BOT_NAME` defaults to `Willow`. Willow normalizes the name to a
+lowercase hyphenated slug for labels, branches, and comment markers. For
+example, `Team Helper` produces labels such as `team-helper::ready`, branches
+such as `team-helper/issue-<iid>-...`, and markers such as
+`<!-- team-helper-summary -->`. Changing the name changes these identifiers;
+Willow does not treat the old name's labels or markers as aliases.
+
+Set `GITLAB_BOT_USERNAME` to the exact GitLab-generated username if users will
+mention that account to request review-comment fixes. A mention of the
+configured identity slug (for example `@team-helper`) is also recognized. The
+username is used to ignore bot-authored webhooks.
+
+## Repository-specific behavior
+
+Put workflow rules in `.autumn/rules.yaml` on the repository's default branch.
+Willow also reads `AGENTS.md` from that branch for issue fixes, MR reviews, and
+comment fixes. Both files are cached in memory for five minutes. See
+[Repository rules](docs/rules.md) for the schema, defaults, and examples.
+
+## HTTP endpoints and operations
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/webhooks/gitlab` | Authenticated GitLab webhook intake. Returns `202` for accepted work, `200` for ignored work, `400` for invalid payloads, and `401` for failed authentication. |
+| `GET /dashboard` | HTML dashboard of run/KPI metrics; supports optional `projectId` and `weeks` query parameters. |
+| `GET /api/metrics/summary` | JSON metrics summary; supports optional `projectId` and `weeks` (default `4`). |
+| `GET /actuator/health` | Health endpoint used by the Docker health check. |
+| `GET /actuator/prometheus` | Prometheus metrics endpoint. |
+
+The dashboard and exposed actuator endpoints do not add application-level user
+authentication. Restrict access with network policy or an authenticated reverse
+proxy if they should not be public.
+
+## Data, privacy, and cost controls
+
+- SQLite uses WAL mode and stores webhook deduplication records, pipeline-fix
+  attempt counts, run metrics, and feedback/KPI events. It does not store raw
+  webhook payloads or model prompts/responses.
+- Local runs use `./data/willow.db`; the container uses `/data/willow.db` on the
+  `willow-data` volume. Back up this volume/file to preserve metrics.
+- Each model call goes through the prompt pipeline: external GitLab text is
+  isolated as untrusted content, repository guidance is bounded, and matching
+  secrets/PII are redacted before calling the provider.
+- Security scans operate on temporary directories under `WILLOW_TEMP_DIR`;
+  scan workspaces are removed after the run. Secret findings are not sent to
+  the model as secret values.
+- Per-run token and EUR budgets stop additional model calls when exceeded.
+  Configure token prices for model routes accurately if cost reporting is
+  required.
+- Willow creates proposal branches/MRs for fixes and never merges them
+  automatically. A human remains responsible for review and merge decisions.
+
+## Development
+
+Run the test suite with `.\mvnw.cmd test` on Windows or `./mvnw test` on
+Unix-like systems. The project uses Java 25, Spring Boot 4.2, SQLite/Flyway,
+Micrometer, Thymeleaf, and JUnit/ArchUnit tests. Docker builds the production
+image using the Maven wrapper's project dependencies and a Java 25 runtime.
