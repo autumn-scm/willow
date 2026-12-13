@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -197,6 +198,49 @@ class ReviewServiceTest {
                 org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
                 org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
                 org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyString());
+    }
+
+    @Test
+    void postsMergeRequestFeedbackWhenReviewModelReturnsInvalidJson() {
+        MergeRequestDetails mr = new MergeRequestDetails(
+                "id", "7", "project", "Fix", "<!-- team-helper-summary -->",
+                "feature", "main", "head", "base", false, "author", List.of(), "opened", "url");
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr);
+        DiffFile diff = new DiffFile("src/App.java", "src/App.java", false, false, false,
+                "@@ -9,0 +10,1 @@\n+class App {}", 1, 0);
+        when(scmPort.getMergeRequestDiffs("project", "7")).thenReturn(List.of(diff));
+        when(rulesLoader.load("project")).thenReturn(context(rulesWithReviewAndDiff(diff)));
+        when(trackerPort.isEnabled()).thenReturn(false);
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
+                new ModelResponse("not json", "test", "review", 1, 1, 0, 1));
+
+        assertThatThrownBy(() -> service.handle(task()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("invalid JSON");
+
+        verify(scmPort).postMergeRequestComment("project", "7",
+                "Team Helper was not able to complete the merge request review due to: "
+                        + "Review model returned invalid JSON");
+    }
+
+    @Test
+    void postsMergeRequestFeedbackWhenSummaryModelFails() {
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr(false));
+        DiffFile diff = new DiffFile("src/App.java", "src/App.java", false, false, false,
+                "@@ -9,0 +10,1 @@\n+class App {}", 1, 0);
+        when(scmPort.getMergeRequestDiffs("project", "7")).thenReturn(List.of(diff));
+        when(rulesLoader.load("project")).thenReturn(context(rulesWithReviewAndDiff(diff)));
+        when(trackerPort.isEnabled()).thenReturn(false);
+        when(promptPipeline.complete(any(PromptInput.class)))
+                .thenThrow(new IllegalStateException("Local Ollama unavailable"));
+
+        assertThatThrownBy(() -> service.handle(task()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Local Ollama unavailable");
+
+        verify(scmPort).postMergeRequestComment("project", "7",
+                "Team Helper was not able to complete the merge request review due to: "
+                        + "Local Ollama unavailable");
     }
 
     private RepositoryRules rulesWithReviewAndDiff(DiffFile diff) {

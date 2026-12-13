@@ -291,9 +291,51 @@ class SecurityCheckServiceTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("scanner crashed");
 
+        verify(scmPort).postMergeRequestComment("project", "7",
+                "Willow was not able to complete the security check due to: scanner crashed");
+
         try (Stream<Path> remaining = Files.list(tempRoot)) {
             assertThat(remaining).isEmpty();
         }
+    }
+
+    @Test
+    void postsMergeRequestFeedbackWhenSecurityExplainModelFails() {
+        when(rulesLoader.load("project")).thenReturn(new RepositoryContext("main", RepositoryRules.defaults(), ""));
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr());
+        when(scmPort.getMergeRequestDiffs("project", "7")).thenReturn(List.of());
+        when(scannerPort.scanDirectory(any())).thenReturn(List.of(
+                new SecurityFinding(Scanner.SEMGREP, "sql-injection", "HIGH",
+                        "src/Repo.java", 42, 42, "SQL injection", false)));
+        when(promptPipeline.complete(any(PromptInput.class)))
+                .thenThrow(new IllegalStateException("Local LLM service unavailable"));
+
+        assertThatThrownBy(() -> service().handle(task()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Local LLM service unavailable");
+
+        verify(scmPort).postMergeRequestComment("project", "7",
+                "Willow was not able to complete the security check due to: Local LLM service unavailable");
+    }
+
+    @Test
+    void reportsScannerDiagnosticsInSecurityReportWhenScannersFail() {
+        when(rulesLoader.load("project")).thenReturn(new RepositoryContext("main", RepositoryRules.defaults(), ""));
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr());
+        when(scmPort.getMergeRequestDiffs("project", "7")).thenReturn(List.of());
+        when(scmPort.getMergeRequestDiscussions("project", "7")).thenReturn(List.of());
+        when(scannerPort.scanDirectoryWithDiagnostics(any())).thenReturn(
+                new SecurityScannerPort.ScanResult(
+                        List.of(),
+                        List.of("Trivy failed (exit code 1): remote error")));
+
+        assertThat(service().handle(task())).isEqualTo(RunStatus.COMPLETED);
+
+        ArgumentCaptor<String> commentCaptor = ArgumentCaptor.forClass(String.class);
+        verify(scmPort).postMergeRequestComment(eq("project"), eq("7"), commentCaptor.capture());
+        assertThat(commentCaptor.getValue())
+                .contains("one or more scanners failed to run", "Trivy failed (exit code 1): remote error")
+                .doesNotContain("No security findings were detected by Gitleaks, Semgrep, or Trivy.");
     }
 
     private static WebhookTask task() {

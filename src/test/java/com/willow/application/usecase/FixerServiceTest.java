@@ -107,6 +107,9 @@ class FixerServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("empty 'changes' array");
         verify(scmPort, never()).createBranch(any(), any(), any());
+        verify(scmPort).postIssueComment("project", "42",
+                "Willow was not able to generate a fix for this issue due to: "
+                        + "Fixing model response returned an empty 'changes' array; at least one change is required");
     }
 
     @Test
@@ -378,6 +381,103 @@ class FixerServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("secret or PII");
         verify(scmPort, never()).createBranch(any(), any(), any());
+        verify(scmPort).postIssueComment("project", "42",
+                "Willow was not able to generate a fix for this issue due to: "
+                        + "Fixing model generated content that contains a secret or PII");
+    }
+
+    @Test
+    void reviewCommentPostsFeedbackToDiscussionWhenModelOutputFormatIsRejected() {
+        String branchName = commentFixBranchName("discussion");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr());
+        when(scmPort.findOpenMergeRequestIidBySourceBranch("project", branchName)).thenReturn(Optional.empty());
+        when(scmPort.getMergeRequestDiscussions("project", "7")).thenReturn(List.of(
+                new DiscussionThread("discussion", "note", "alice",
+                        "@willow please handle null input", "src/Parser.java", 9, false)));
+        when(scmPort.getFileContent("project", "src/Parser.java", "feature"))
+                .thenReturn(Optional.of("class Parser {}"));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
+                new ModelResponse("not valid json", "test", "fixer", 10, 5, 0, 1));
+
+        assertThatThrownBy(() -> service.fixReviewComment(commentTask()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("invalid JSON");
+
+        verify(scmPort, never()).createBranch(any(), any(), any());
+        verify(scmPort).replyToDiscussion("project", "7", "discussion",
+                "Willow was not able to answer due to: Fixing model returned invalid JSON");
+    }
+
+    @Test
+    void reviewCommentPostsFeedbackToDiscussionWhenModelFails() {
+        String branchName = commentFixBranchName("discussion");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr());
+        when(scmPort.findOpenMergeRequestIidBySourceBranch("project", branchName)).thenReturn(Optional.empty());
+        when(scmPort.getMergeRequestDiscussions("project", "7")).thenReturn(List.of(
+                new DiscussionThread("discussion", "note", "alice",
+                        "@willow please handle null input", "src/Parser.java", 9, false)));
+        when(scmPort.getFileContent("project", "src/Parser.java", "feature"))
+                .thenReturn(Optional.of("class Parser {}"));
+        when(promptPipeline.complete(any(PromptInput.class)))
+                .thenThrow(new com.willow.domain.model.BudgetExceededException("EUR budget exceeded: 0.250000 >= 0.250000"));
+
+        assertThatThrownBy(() -> service.fixReviewComment(commentTask()))
+                .isInstanceOf(com.willow.domain.model.BudgetExceededException.class);
+
+        verify(scmPort).replyToDiscussion("project", "7", "discussion",
+                "Willow was not able to answer due to: EUR budget exceeded: 0.250000 >= 0.250000");
+    }
+
+    @Test
+    void reviewCommentPostsFeedbackWhenMentionedOutsideInlineDiffFile() {
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr());
+        when(scmPort.getMergeRequestDiscussions("project", "7")).thenReturn(List.of(
+                new DiscussionThread("discussion", "note", "alice",
+                        "@willow please fix this", null, null, false)));
+
+        assertThat(service.fixReviewComment(commentTask())).isEqualTo(RunStatus.SKIPPED);
+
+        verify(promptPipeline, never()).complete(any());
+        verify(scmPort).replyToDiscussion("project", "7", "discussion",
+                "Willow was not able to answer due to: "
+                        + "no file path was found on this comment (comment-fix requires an inline diff comment on a file)");
+    }
+
+    @Test
+    void reviewCommentPostsFeedbackWhenTargetFileIsMissingOnBranch() {
+        String branchName = commentFixBranchName("discussion");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr());
+        when(scmPort.findOpenMergeRequestIidBySourceBranch("project", branchName)).thenReturn(Optional.empty());
+        when(scmPort.getMergeRequestDiscussions("project", "7")).thenReturn(List.of(
+                new DiscussionThread("discussion", "note", "alice",
+                        "@willow please fix this", "src/Missing.java", 9, false)));
+        when(scmPort.getFileContent("project", "src/Missing.java", "feature")).thenReturn(Optional.empty());
+
+        assertThat(service.fixReviewComment(commentTask())).isEqualTo(RunStatus.SKIPPED);
+
+        verify(promptPipeline, never()).complete(any());
+        verify(scmPort).replyToDiscussion("project", "7", "discussion",
+                "Willow was not able to answer due to: file `src/Missing.java` was not found on branch `feature`");
+    }
+
+    @Test
+    void pipelineFixPostsMergeRequestFeedbackWhenModelOutputIsRejected() {
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr());
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
+                new ModelResponse("{\"changes\":[]}", "test", "fixer", 10, 5, 0, 1));
+
+        assertThatThrownBy(() -> service.fixPipelineFailure("project", "7", "700", 1, "COMPILATION_ERROR"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("empty 'changes' array");
+
+        verify(scmPort).postMergeRequestComment("project", "7",
+                "Willow was not able to fix pipeline #700 failure due to: "
+                        + "Fixing model response returned an empty 'changes' array; at least one change is required");
     }
 
     private RepositoryContext context() {

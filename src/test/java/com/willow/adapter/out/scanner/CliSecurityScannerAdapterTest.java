@@ -197,4 +197,28 @@ class CliSecurityScannerAdapterTest {
 
         assertThat(adapter.scanDirectory(tempDir)).isEmpty();
     }
+
+    @Test
+    void scanDirectoryWithDiagnosticsCapturesScannerFailures() {
+        CliSecurityScannerAdapter adapter = new CliSecurityScannerAdapter(
+                new ScannerProperties("semgrep", "gitleaks", "trivy", 30),
+                new ObjectMapper(),
+                (command, workingDir, timeout) -> {
+                    if ("gitleaks".equals(command.getFirst())) {
+                        throw new IOException("Cannot run program \"gitleaks\"");
+                    }
+                    if ("semgrep".equals(command.getFirst())) {
+                        return new CliSecurityScannerAdapter.CommandResult(2, "", "semgrep crashed");
+                    }
+                    return new CliSecurityScannerAdapter.CommandResult(1, "", "trivy 429 error");
+                });
+
+        var result = adapter.scanDirectoryWithDiagnostics(tempDir);
+
+        assertThat(result.findings()).isEmpty();
+        assertThat(result.errors()).containsExactly(
+                "gitleaks failed to execute: Cannot run program \"gitleaks\"",
+                "Semgrep failed (exit code 2): semgrep crashed",
+                "Trivy failed (exit code 1): trivy 429 error");
+    }
 }

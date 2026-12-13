@@ -46,37 +46,47 @@ public class CliSecurityScannerAdapter implements SecurityScannerPort {
 
     @Override
     public List<SecurityFinding> scanDirectory(Path targetDir) {
-        Objects.requireNonNull(targetDir, "targetDir must not be null");
-        List<SecurityFinding> findings = new ArrayList<>();
-        findings.addAll(runGitleaks(targetDir));
-        findings.addAll(runSemgrep(targetDir));
-        findings.addAll(runTrivy(targetDir));
-        return List.copyOf(findings);
+        return scanDirectoryWithDiagnostics(targetDir).findings();
     }
 
-    private List<SecurityFinding> runGitleaks(Path targetDir) {
+    @Override
+    public ScanResult scanDirectoryWithDiagnostics(Path targetDir) {
+        Objects.requireNonNull(targetDir, "targetDir must not be null");
+        List<SecurityFinding> findings = new ArrayList<>();
+        List<String> errors = new ArrayList<>();
+        findings.addAll(runGitleaks(targetDir, errors));
+        findings.addAll(runSemgrep(targetDir, errors));
+        findings.addAll(runTrivy(targetDir, errors));
+        return new ScanResult(findings, errors);
+    }
+
+    private List<SecurityFinding> runGitleaks(Path targetDir, List<String> errors) {
         Path reportFile = null;
         try {
             reportFile = Files.createTempFile("willow-gitleaks-", ".json");
             List<String> command = List.of(
                     properties.gitleaksBin(), "detect", "--no-git", "--source", ".",
                     "--report-format", "json", "--report-path", reportFile.toAbsolutePath().toString());
-            CommandResult result = executeSafely("gitleaks", command, targetDir);
-            if (result == null || (result.exitCode() != 0 && result.exitCode() != 1)) {
-                if (result != null) {
-                    LOGGER.warn("Gitleaks exited with unexpected code {}: {}", result.exitCode(), result.stderr());
-                }
+            CommandResult result = executeSafely("gitleaks", command, targetDir, errors);
+            if (result == null) {
+                return List.of();
+            }
+            if (result.exitCode() != 0 && result.exitCode() != 1) {
+                String diagnostic = summarizeDiagnostic(result.stderr());
+                LOGGER.warn("Gitleaks exited with unexpected code {}: {}", result.exitCode(), result.stderr());
+                errors.add("Gitleaks failed (exit code " + result.exitCode() + "): " + diagnostic);
                 return List.of();
             }
             String json = Files.exists(reportFile) ? Files.readString(reportFile, StandardCharsets.UTF_8) : "";
             if (json.isBlank()) {
                 json = result.stdout();
             }
-            List<SecurityFinding> findings = parseGitleaksJson(json);
+            List<SecurityFinding> findings = parseGitleaksJson(json, errors);
             LOGGER.info("Gitleaks completed: exitCode={}, findings={}", result.exitCode(), findings.size());
             return findings;
         } catch (IOException e) {
             LOGGER.warn("Failed to read Gitleaks report: {}", e.getMessage());
+            errors.add("Gitleaks failed to read report: " + summarizeDiagnostic(e.getMessage()));
             return List.of();
         } finally {
             if (reportFile != null) {
@@ -88,35 +98,40 @@ public class CliSecurityScannerAdapter implements SecurityScannerPort {
         }
     }
 
-    private List<SecurityFinding> runSemgrep(Path targetDir) {
+    private List<SecurityFinding> runSemgrep(Path targetDir, List<String> errors) {
         List<String> command = List.of(
                 properties.semgrepBin(), "scan", "--config", "auto", "--json", ".");
-        CommandResult result = executeSafely("semgrep", command, targetDir);
-        if (result == null || (result.exitCode() != 0 && result.exitCode() != 1)) {
-            if (result != null) {
-                LOGGER.warn("Semgrep exited with unexpected code {}: {}", result.exitCode(), result.stderr());
-            }
+        CommandResult result = executeSafely("semgrep", command, targetDir, errors);
+        if (result == null) {
             return List.of();
         }
-        List<SecurityFinding> findings = parseSemgrepJson(result.stdout());
+        if (result.exitCode() != 0 && result.exitCode() != 1) {
+            String diagnostic = summarizeDiagnostic(result.stderr());
+            LOGGER.warn("Semgrep exited with unexpected code {}: {}", result.exitCode(), result.stderr());
+            errors.add("Semgrep failed (exit code " + result.exitCode() + "): " + diagnostic);
+            return List.of();
+        }
+        List<SecurityFinding> findings = parseSemgrepJson(result.stdout(), errors);
         LOGGER.info("Semgrep completed: exitCode={}, findings={}", result.exitCode(), findings.size());
         return findings;
     }
 
-    private List<SecurityFinding> runTrivy(Path targetDir) {
+    private List<SecurityFinding> runTrivy(Path targetDir, List<String> errors) {
         List<String> command = List.of(
                 properties.trivyBin(), "fs", "--offline-scan", "--format", "json",
                 "--scanners", "vuln,license", ".");
-        CommandResult result = executeSafely("trivy", command, targetDir);
+        CommandResult result = executeSafely("trivy", command, targetDir, errors);
         if (result == null) {
             return List.of();
         }
         if (result.exitCode() != 0) {
+            String diagnostic = summarizeDiagnostic(result.stderr());
             LOGGER.warn("Trivy scan failed: exitCode={}, stderr={}",
-                    result.exitCode(), summarizeDiagnostic(result.stderr()));
+                    result.exitCode(), diagnostic);
+            errors.add("Trivy failed (exit code " + result.exitCode() + "): " + diagnostic);
             return List.of();
         }
-        List<SecurityFinding> findings = parseTrivyJson(result.stdout());
+        List<SecurityFinding> findings = parseTrivyJson(result.stdout(), errors);
         LOGGER.info("Trivy completed: exitCode={}, findings={}", result.exitCode(), findings.size());
         return findings;
     }
@@ -129,20 +144,27 @@ public class CliSecurityScannerAdapter implements SecurityScannerPort {
         return trimmed.length() <= 1000 ? trimmed : trimmed.substring(0, 1000) + "...";
     }
 
-    private CommandResult executeSafely(String scannerName, List<String> command, Path targetDir) {
+    private CommandResult executeSafely(
+            String scannerName, List<String> command, Path targetDir, List<String> errors) {
         try {
             return commandExecutor.execute(command, targetDir, Duration.ofSeconds(properties.timeoutSeconds()));
         } catch (IOException e) {
             LOGGER.warn("Failed to execute {} scanner ({}): {}", scannerName, command.getFirst(), e.getMessage());
+            errors.add(scannerName + " failed to execute: " + summarizeDiagnostic(e.getMessage()));
             return null;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             LOGGER.warn("Interrupted while executing {} scanner", scannerName);
+            errors.add(scannerName + " execution was interrupted");
             return null;
         }
     }
 
     List<SecurityFinding> parseGitleaksJson(String stdout) {
+        return parseGitleaksJson(stdout, new ArrayList<>());
+    }
+
+    private List<SecurityFinding> parseGitleaksJson(String stdout, List<String> errors) {
         if (stdout == null || stdout.isBlank()) {
             return List.of();
         }
@@ -165,11 +187,16 @@ public class CliSecurityScannerAdapter implements SecurityScannerPort {
             return findings;
         } catch (IOException e) {
             LOGGER.warn("Failed to parse Gitleaks JSON output: {}", e.getMessage());
+            errors.add("Gitleaks output could not be parsed: " + summarizeDiagnostic(e.getMessage()));
             return List.of();
         }
     }
 
     List<SecurityFinding> parseSemgrepJson(String stdout) {
+        return parseSemgrepJson(stdout, new ArrayList<>());
+    }
+
+    private List<SecurityFinding> parseSemgrepJson(String stdout, List<String> errors) {
         if (stdout == null || stdout.isBlank()) {
             return List.of();
         }
@@ -194,11 +221,16 @@ public class CliSecurityScannerAdapter implements SecurityScannerPort {
             return findings;
         } catch (IOException e) {
             LOGGER.warn("Failed to parse Semgrep JSON output: {}", e.getMessage());
+            errors.add("Semgrep output could not be parsed: " + summarizeDiagnostic(e.getMessage()));
             return List.of();
         }
     }
 
     List<SecurityFinding> parseTrivyJson(String stdout) {
+        return parseTrivyJson(stdout, new ArrayList<>());
+    }
+
+    private List<SecurityFinding> parseTrivyJson(String stdout, List<String> errors) {
         if (stdout == null || stdout.isBlank()) {
             return List.of();
         }
@@ -241,6 +273,7 @@ public class CliSecurityScannerAdapter implements SecurityScannerPort {
             return findings;
         } catch (IOException e) {
             LOGGER.warn("Failed to parse Trivy JSON output: {}", e.getMessage());
+            errors.add("Trivy output could not be parsed: " + summarizeDiagnostic(e.getMessage()));
             return List.of();
         }
     }

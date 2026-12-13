@@ -5,9 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
 import com.willow.application.service.BotIdentity;
+import com.willow.application.service.GuardrailsService;
 import com.willow.application.service.PromptInput;
 import com.willow.application.service.PromptPipeline;
 import com.willow.application.service.RulesLoaderService;
+import com.willow.application.service.UseCaseFailureNotifier;
 import com.willow.application.service.WebhookTask;
 import com.willow.application.service.WebhookTaskHandler;
 import com.willow.domain.model.IssueDetails;
@@ -17,6 +19,7 @@ import com.willow.domain.port.out.ModelResponse;
 import com.willow.domain.port.out.ScmPort;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.stereotype.Service;
 
@@ -41,6 +44,7 @@ public class TriageService implements WebhookTaskHandler {
     private final PromptPipeline promptPipeline;
     private final ObjectMapper objectMapper;
     private final BotIdentity botIdentity;
+    private final UseCaseFailureNotifier failureNotifier;
 
     public TriageService(
             ScmPort scmPort,
@@ -48,11 +52,24 @@ public class TriageService implements WebhookTaskHandler {
             PromptPipeline promptPipeline,
             ObjectMapper objectMapper,
             BotIdentity botIdentity) {
+        this(scmPort, rulesLoader, promptPipeline, objectMapper, botIdentity,
+                new UseCaseFailureNotifier(scmPort, new GuardrailsService((p, t, c) -> {}), botIdentity));
+    }
+
+    @Autowired
+    public TriageService(
+            ScmPort scmPort,
+            RulesLoaderService rulesLoader,
+            PromptPipeline promptPipeline,
+            ObjectMapper objectMapper,
+            BotIdentity botIdentity,
+            UseCaseFailureNotifier failureNotifier) {
         this.scmPort = Objects.requireNonNull(scmPort, "scmPort must not be null");
         this.rulesLoader = Objects.requireNonNull(rulesLoader, "rulesLoader must not be null");
         this.promptPipeline = Objects.requireNonNull(promptPipeline, "promptPipeline must not be null");
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
         this.botIdentity = Objects.requireNonNull(botIdentity, "botIdentity must not be null");
+        this.failureNotifier = Objects.requireNonNull(failureNotifier, "failureNotifier must not be null");
     }
 
     @Override
@@ -66,6 +83,16 @@ public class TriageService implements WebhookTaskHandler {
         if (task.useCase() != UseCaseType.TRIAGE) {
             throw new IllegalArgumentException("TriageService cannot handle " + task.useCase());
         }
+        try {
+            return doHandle(task);
+        } catch (RuntimeException exception) {
+            failureNotifier.notifyIssueFailure(
+                    task.projectId(), task.targetIid(), "triage this issue", exception);
+            throw exception;
+        }
+    }
+
+    private RunStatus doHandle(WebhookTask task) {
 
         IssueDetails issue = scmPort.getIssue(task.projectId(), task.targetIid());
         RepositoryContext context = rulesLoader.load(task.projectId());

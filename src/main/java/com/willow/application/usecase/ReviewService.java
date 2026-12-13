@@ -5,9 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
 import com.willow.application.service.BotIdentity;
+import com.willow.application.service.GuardrailsService;
 import com.willow.application.service.PromptInput;
 import com.willow.application.service.PromptPipeline;
 import com.willow.application.service.RulesLoaderService;
+import com.willow.application.service.UseCaseFailureNotifier;
 import com.willow.application.service.WebhookTask;
 import com.willow.application.service.WebhookTaskHandler;
 import com.willow.domain.model.DiffFile;
@@ -49,8 +51,8 @@ public class ReviewService implements WebhookTaskHandler {
     private final ConventionChecker conventionChecker;
     private final ObjectMapper objectMapper;
     private final BotIdentity botIdentity;
+    private final UseCaseFailureNotifier failureNotifier;
 
-    @Autowired
     public ReviewService(ScmPort scmPort,
                          TrackerPort trackerPort,
                          RulesLoaderService rulesLoader,
@@ -58,7 +60,20 @@ public class ReviewService implements WebhookTaskHandler {
                          ObjectMapper objectMapper,
                          BotIdentity botIdentity) {
         this(scmPort, trackerPort, rulesLoader, promptPipeline, new RiskScorer(),
-                new ConventionChecker(), objectMapper, botIdentity);
+                new ConventionChecker(), objectMapper, botIdentity,
+                new UseCaseFailureNotifier(scmPort, new GuardrailsService((p, t, c) -> {}), botIdentity));
+    }
+
+    @Autowired
+    public ReviewService(ScmPort scmPort,
+                         TrackerPort trackerPort,
+                         RulesLoaderService rulesLoader,
+                         PromptPipeline promptPipeline,
+                         ObjectMapper objectMapper,
+                         BotIdentity botIdentity,
+                         UseCaseFailureNotifier failureNotifier) {
+        this(scmPort, trackerPort, rulesLoader, promptPipeline, new RiskScorer(),
+                new ConventionChecker(), objectMapper, botIdentity, failureNotifier);
     }
 
     public ReviewService(ScmPort scmPort,
@@ -69,6 +84,20 @@ public class ReviewService implements WebhookTaskHandler {
                          ConventionChecker conventionChecker,
                          ObjectMapper objectMapper,
                          BotIdentity botIdentity) {
+        this(scmPort, trackerPort, rulesLoader, promptPipeline, riskScorer,
+                conventionChecker, objectMapper, botIdentity,
+                new UseCaseFailureNotifier(scmPort, new GuardrailsService((p, t, c) -> {}), botIdentity));
+    }
+
+    public ReviewService(ScmPort scmPort,
+                         TrackerPort trackerPort,
+                         RulesLoaderService rulesLoader,
+                         PromptPipeline promptPipeline,
+                         RiskScorer riskScorer,
+                         ConventionChecker conventionChecker,
+                         ObjectMapper objectMapper,
+                         BotIdentity botIdentity,
+                         UseCaseFailureNotifier failureNotifier) {
         this.scmPort = Objects.requireNonNull(scmPort, "scmPort must not be null");
         this.trackerPort = Objects.requireNonNull(trackerPort, "trackerPort must not be null");
         this.rulesLoader = Objects.requireNonNull(rulesLoader, "rulesLoader must not be null");
@@ -77,6 +106,7 @@ public class ReviewService implements WebhookTaskHandler {
         this.conventionChecker = Objects.requireNonNull(conventionChecker, "conventionChecker must not be null");
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
         this.botIdentity = Objects.requireNonNull(botIdentity, "botIdentity must not be null");
+        this.failureNotifier = Objects.requireNonNull(failureNotifier, "failureNotifier must not be null");
     }
 
     @Override
@@ -90,6 +120,16 @@ public class ReviewService implements WebhookTaskHandler {
         if (task.useCase() != UseCaseType.MR_REVIEW) {
             throw new IllegalArgumentException("ReviewService cannot handle " + task.useCase());
         }
+        try {
+            return doHandle(task);
+        } catch (RuntimeException exception) {
+            failureNotifier.notifyMergeRequestFailure(
+                    task.projectId(), task.targetIid(), "complete the merge request review", exception);
+            throw exception;
+        }
+    }
+
+    private RunStatus doHandle(WebhookTask task) {
 
         MergeRequestDetails mr = scmPort.getMergeRequest(task.projectId(), task.targetIid());
         List<DiffFile> allDiffs = scmPort.getMergeRequestDiffs(task.projectId(), task.targetIid());

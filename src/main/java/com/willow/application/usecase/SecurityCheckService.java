@@ -6,9 +6,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
 import com.willow.application.service.BotIdentity;
+import com.willow.application.service.GuardrailsService;
 import com.willow.application.service.PromptInput;
 import com.willow.application.service.PromptPipeline;
 import com.willow.application.service.RulesLoaderService;
+import com.willow.application.service.UseCaseFailureNotifier;
 import com.willow.application.service.WebhookTask;
 import com.willow.application.service.WebhookTaskHandler;
 import com.willow.domain.model.DiffFile;
@@ -75,6 +77,7 @@ public class SecurityCheckService implements WebhookTaskHandler {
     private final ObjectMapper objectMapper;
     private final BotIdentity botIdentity;
     private final Path tempWorkspaceRoot;
+    private final UseCaseFailureNotifier failureNotifier;
 
     @Autowired
     public SecurityCheckService(
@@ -84,9 +87,23 @@ public class SecurityCheckService implements WebhookTaskHandler {
             PromptPipeline promptPipeline,
             ObjectMapper objectMapper,
             BotIdentity botIdentity,
+            UseCaseFailureNotifier failureNotifier,
             @Value("${willow.security.temp-workspace-root:/tmp/willow-workspaces}") String tempWorkspaceRoot) {
         this(scmPort, securityScannerPort, rulesLoader, promptPipeline, objectMapper, botIdentity,
-                Path.of(tempWorkspaceRoot));
+                Path.of(tempWorkspaceRoot), failureNotifier);
+    }
+
+    public SecurityCheckService(
+            ScmPort scmPort,
+            SecurityScannerPort securityScannerPort,
+            RulesLoaderService rulesLoader,
+            PromptPipeline promptPipeline,
+            ObjectMapper objectMapper,
+            BotIdentity botIdentity,
+            String tempWorkspaceRoot) {
+        this(scmPort, securityScannerPort, rulesLoader, promptPipeline, objectMapper, botIdentity,
+                Path.of(tempWorkspaceRoot),
+                new UseCaseFailureNotifier(scmPort, new GuardrailsService((p, t, c) -> {}), botIdentity));
     }
 
     public SecurityCheckService(
@@ -97,6 +114,20 @@ public class SecurityCheckService implements WebhookTaskHandler {
             ObjectMapper objectMapper,
             BotIdentity botIdentity,
             Path tempWorkspaceRoot) {
+        this(scmPort, securityScannerPort, rulesLoader, promptPipeline, objectMapper, botIdentity,
+                tempWorkspaceRoot,
+                new UseCaseFailureNotifier(scmPort, new GuardrailsService((p, t, c) -> {}), botIdentity));
+    }
+
+    public SecurityCheckService(
+            ScmPort scmPort,
+            SecurityScannerPort securityScannerPort,
+            RulesLoaderService rulesLoader,
+            PromptPipeline promptPipeline,
+            ObjectMapper objectMapper,
+            BotIdentity botIdentity,
+            Path tempWorkspaceRoot,
+            UseCaseFailureNotifier failureNotifier) {
         this.scmPort = Objects.requireNonNull(scmPort, "scmPort must not be null");
         this.securityScannerPort = Objects.requireNonNull(securityScannerPort, "securityScannerPort must not be null");
         this.rulesLoader = Objects.requireNonNull(rulesLoader, "rulesLoader must not be null");
@@ -104,6 +135,7 @@ public class SecurityCheckService implements WebhookTaskHandler {
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
         this.botIdentity = Objects.requireNonNull(botIdentity, "botIdentity must not be null");
         this.tempWorkspaceRoot = Objects.requireNonNull(tempWorkspaceRoot, "tempWorkspaceRoot must not be null");
+        this.failureNotifier = Objects.requireNonNull(failureNotifier, "failureNotifier must not be null");
     }
 
     @Override
@@ -117,7 +149,16 @@ public class SecurityCheckService implements WebhookTaskHandler {
         if (task.useCase() != UseCaseType.SECURITY_CHECK) {
             throw new IllegalArgumentException("SecurityCheckService cannot handle " + task.useCase());
         }
+        try {
+            return doHandle(task);
+        } catch (RuntimeException exception) {
+            failureNotifier.notifyMergeRequestFailure(
+                    task.projectId(), task.targetIid(), "complete the security check", exception);
+            throw exception;
+        }
+    }
 
+    private RunStatus doHandle(WebhookTask task) {
         RepositoryContext context = rulesLoader.load(task.projectId());
         RepositoryRules rules = context.rules();
         if (!rules.enabledUseCases().securityCheck()) {
@@ -129,18 +170,19 @@ public class SecurityCheckService implements WebhookTaskHandler {
         MergeRequestDetails mr = scmPort.getMergeRequest(task.projectId(), task.targetIid());
         List<DiffFile> diffs = scmPort.getMergeRequestDiffs(task.projectId(), task.targetIid());
 
+        SecurityScannerPort.ScanResult scanResult = scanMaterializedFiles(task.projectId(), mr, diffs);
         List<SecurityFinding> findings = groupFindingsForReport(
-                deduplicateFindings(scanMaterializedFiles(task.projectId(), mr, diffs)));
+                deduplicateFindings(scanResult.findings()));
         List<ExplainedFinding> explainedFindings = explainFindings(task.projectId(), findings);
 
-        String report = formatReport(explainedFindings);
+        String report = formatReport(task.projectId(), explainedFindings, scanResult.errors());
         postOrUpdateReport(task.projectId(), task.targetIid(), report);
-        LOGGER.info("Security check completed: projectId={}, mr=!{}, findings={}",
-                task.projectId(), task.targetIid(), findings.size());
+        LOGGER.info("Security check completed: projectId={}, mr=!{}, findings={}, scannerErrors={}",
+                task.projectId(), task.targetIid(), findings.size(), scanResult.errors().size());
         return RunStatus.COMPLETED;
     }
 
-    private List<SecurityFinding> scanMaterializedFiles(String projectId, MergeRequestDetails mr,
+    private SecurityScannerPort.ScanResult scanMaterializedFiles(String projectId, MergeRequestDetails mr,
             List<DiffFile> diffs) {
         Path tempDir = null;
         try {
@@ -156,7 +198,12 @@ public class SecurityCheckService implements WebhookTaskHandler {
             }
             LOGGER.info("Materialized {} files (from {} MR diffs) at ref={} for security scan",
                     materializedCount, diffs == null ? 0 : diffs.size(), ref);
-            return securityScannerPort.scanDirectory(tempDir);
+            SecurityScannerPort.ScanResult scanResult = securityScannerPort.scanDirectoryWithDiagnostics(tempDir);
+            if (scanResult == null) {
+                return new SecurityScannerPort.ScanResult(
+                        securityScannerPort.scanDirectory(tempDir), List.of());
+            }
+            return scanResult;
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to materialize files for security scan", e);
         } finally {
@@ -461,13 +508,19 @@ public class SecurityCheckService implements WebhookTaskHandler {
         return text;
     }
 
-    private String formatReport(List<ExplainedFinding> findings) {
+    private String formatReport(String projectId, List<ExplainedFinding> findings, List<String> scannerErrors) {
         String marker = botIdentity.marker("security-report");
         StringBuilder sb = new StringBuilder();
         sb.append(marker).append("\n");
         sb.append("### ").append(botIdentity.name()).append(" Security Report\n\n");
         if (findings.isEmpty()) {
-            sb.append("No security findings were detected by Gitleaks, Semgrep, or Trivy.\n");
+            if (scannerErrors.isEmpty()) {
+                sb.append("No security findings were detected by Gitleaks, Semgrep, or Trivy.\n");
+                return sb.toString();
+            }
+            sb.append("No security findings were reported by the scanners that completed, ")
+                    .append("but one or more scanners failed to run:\n");
+            appendScannerErrors(projectId, sb, scannerErrors);
             return sb.toString();
         }
         sb.append("| Scanner | Severity | Rule | Location | Explanation & Remediation |\n");
@@ -497,7 +550,17 @@ public class SecurityCheckService implements WebhookTaskHandler {
                     .append("`").append(escapeCell(location)).append("` | ")
                     .append(escapeCell(String.join(" ", explanations))).append(" |\n");
         }
+        if (!scannerErrors.isEmpty()) {
+            sb.append("\n> **Warning:** Some security scanners were not able to complete:\n");
+            appendScannerErrors(projectId, sb, scannerErrors);
+        }
         return sb.toString();
+    }
+
+    private void appendScannerErrors(String projectId, StringBuilder sb, List<String> scannerErrors) {
+        for (String error : scannerErrors) {
+            sb.append("- ").append(failureNotifier.sanitizeReason(projectId, error)).append('\n');
+        }
     }
 
     private static ReportGroupKey reportGroupKey(SecurityFinding finding) {

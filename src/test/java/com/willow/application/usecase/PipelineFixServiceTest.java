@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
@@ -187,6 +188,48 @@ class PipelineFixServiceTest {
         verify(fixerService).fixPipelineFailure(org.mockito.ArgumentMatchers.eq("project"),
                 org.mockito.ArgumentMatchers.eq("12"), org.mockito.ArgumentMatchers.eq("701"),
                 org.mockito.ArgumentMatchers.eq(2), any());
+    }
+
+    @Test
+    void postsMergeRequestFeedbackWhenPipelineSummaryModelFails() {
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr("feature/ordinary", List.of()));
+        when(scmPort.getFailedJobIdsForPipeline("project", "700")).thenReturn(List.of("job-1"));
+        when(scmPort.getPipelineJobLog("project", "job-1")).thenReturn("[ERROR] cannot find symbol");
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
+                new ModelResponse("   ", "test", "summary", 10, 0, 0, 1));
+
+        assertThatThrownBy(() -> service.handle(task()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("empty response");
+
+        verify(scmPort).postMergeRequestComment("project", "7",
+                "Team Helper was not able to summarize pipeline #700 failure due to: "
+                        + "Pipeline summary model returned an empty response");
+    }
+
+    @Test
+    void doesNotDuplicateFailureFeedbackWhenFixerThrowsAfterSummaryPosted() {
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "7"))
+                .thenReturn(mr("team-helper/issue-3-123", List.of()));
+        when(scmPort.getFailedJobIdsForPipeline("project", "700")).thenReturn(List.of("job-1"));
+        when(scmPort.getPipelineJobLog("project", "job-1"))
+                .thenReturn("[ERROR] src/main/java/App.java:[18,4] cannot find symbol");
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
+                new ModelResponse("Missing symbol.", "test", "summary", 10, 20, 0, 1));
+        when(attemptPort.countAttempts("project", "7")).thenReturn(0L);
+        when(attemptPort.claimAttempt("project", "7", 2)).thenReturn(true);
+        when(fixerService.fixPipelineFailure(any(), any(), any(), anyInt(), any()))
+                .thenThrow(new IllegalArgumentException("Fixing model returned invalid JSON"));
+
+        assertThatThrownBy(() -> service.handle(task()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("invalid JSON");
+
+        // Only the summary comment was posted by PipelineFixService; FixerService owns fix failure feedback.
+        verify(scmPort).postMergeRequestComment("project", "7",
+                "### Team Helper pipeline failure summary\n\nMissing symbol.");
     }
 
     private RepositoryContext context() {

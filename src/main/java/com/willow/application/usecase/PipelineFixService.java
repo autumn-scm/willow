@@ -4,9 +4,11 @@ import com.willow.application.port.out.PipelineFixAttemptPort;
 import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
 import com.willow.application.service.BotIdentity;
+import com.willow.application.service.GuardrailsService;
 import com.willow.application.service.PromptInput;
 import com.willow.application.service.PromptPipeline;
 import com.willow.application.service.RulesLoaderService;
+import com.willow.application.service.UseCaseFailureNotifier;
 import com.willow.application.service.WebhookTask;
 import com.willow.application.service.WebhookTaskHandler;
 import com.willow.domain.model.MergeRequestDetails;
@@ -47,8 +49,8 @@ public class PipelineFixService implements WebhookTaskHandler {
     private final DeterministicLogParser logParser;
     private final int maxFixAttempts;
     private final BotIdentity botIdentity;
+    private final UseCaseFailureNotifier failureNotifier;
 
-    @Autowired
     public PipelineFixService(ScmPort scmPort,
                               RulesLoaderService rulesLoader,
                               PromptPipeline promptPipeline,
@@ -57,7 +59,22 @@ public class PipelineFixService implements WebhookTaskHandler {
                               BotIdentity botIdentity,
                               @Value("${willow.budgets.max-pipeline-fix-attempts:2}") int maxFixAttempts) {
         this(scmPort, rulesLoader, promptPipeline, fixerService, attemptPort,
-                botIdentity, new DeterministicLogParser(), maxFixAttempts);
+                botIdentity, new DeterministicLogParser(),
+                new UseCaseFailureNotifier(scmPort, new GuardrailsService((p, t, c) -> {}), botIdentity),
+                maxFixAttempts);
+    }
+
+    @Autowired
+    public PipelineFixService(ScmPort scmPort,
+                              RulesLoaderService rulesLoader,
+                              PromptPipeline promptPipeline,
+                              FixerService fixerService,
+                              PipelineFixAttemptPort attemptPort,
+                              BotIdentity botIdentity,
+                              UseCaseFailureNotifier failureNotifier,
+                              @Value("${willow.budgets.max-pipeline-fix-attempts:2}") int maxFixAttempts) {
+        this(scmPort, rulesLoader, promptPipeline, fixerService, attemptPort,
+                botIdentity, new DeterministicLogParser(), failureNotifier, maxFixAttempts);
     }
 
     PipelineFixService(ScmPort scmPort,
@@ -68,6 +85,21 @@ public class PipelineFixService implements WebhookTaskHandler {
                       BotIdentity botIdentity,
                       DeterministicLogParser logParser,
                       int maxFixAttempts) {
+        this(scmPort, rulesLoader, promptPipeline, fixerService, attemptPort,
+                botIdentity, logParser,
+                new UseCaseFailureNotifier(scmPort, new GuardrailsService((p, t, c) -> {}), botIdentity),
+                maxFixAttempts);
+    }
+
+    PipelineFixService(ScmPort scmPort,
+                      RulesLoaderService rulesLoader,
+                      PromptPipeline promptPipeline,
+                      FixerService fixerService,
+                      PipelineFixAttemptPort attemptPort,
+                      BotIdentity botIdentity,
+                      DeterministicLogParser logParser,
+                      UseCaseFailureNotifier failureNotifier,
+                      int maxFixAttempts) {
         this.scmPort = Objects.requireNonNull(scmPort, "scmPort must not be null");
         this.rulesLoader = Objects.requireNonNull(rulesLoader, "rulesLoader must not be null");
         this.promptPipeline = Objects.requireNonNull(promptPipeline, "promptPipeline must not be null");
@@ -75,6 +107,7 @@ public class PipelineFixService implements WebhookTaskHandler {
         this.attemptPort = Objects.requireNonNull(attemptPort, "attemptPort must not be null");
         this.botIdentity = Objects.requireNonNull(botIdentity, "botIdentity must not be null");
         this.logParser = Objects.requireNonNull(logParser, "logParser must not be null");
+        this.failureNotifier = Objects.requireNonNull(failureNotifier, "failureNotifier must not be null");
         if (maxFixAttempts < 0) {
             throw new IllegalArgumentException("maxFixAttempts cannot be negative");
         }
@@ -118,57 +151,65 @@ public class PipelineFixService implements WebhookTaskHandler {
             }
         }
 
-        RepositoryContext context = rulesLoader.load(task.projectId());
-        RepositoryRules rules = context.rules();
-        if (!rules.enabledUseCases().pipelineFix()) {
-            LOGGER.info("Pipeline fix skipped (disabled in repository rules): projectId={}, mr=!{}, pipeline={}",
-                    task.projectId(), mrIid, pipelineId);
-            return RunStatus.SKIPPED;
-        }
-        MergeRequestDetails mr = scmPort.getMergeRequest(task.projectId(), mrIid);
-        List<String> failedJobIds = scmPort.getFailedJobIdsForPipeline(task.projectId(), pipelineId);
-        List<Result> failures = new ArrayList<>();
-        for (String jobId : failedJobIds) {
-            failures.add(logParser.parse(scmPort.getPipelineJobLog(task.projectId(), jobId)));
-        }
-        FailureCategory category = primaryCategory(failures);
-        String extractedLogs = combineSummaries(failures);
-
-        ModelResponse response = promptPipeline.complete(new PromptInput(
-                UseCaseType.PIPELINE_FIX,
-                "Summarize the root cause of this GitLab pipeline failure concisely. "
-                        + "Use only the deterministic failure excerpts provided; do not infer missing details.",
-                "gitlab_pipeline_failure",
-                summaryPromptContent(mr.title(), pipelineId, extractedLogs),
-                task.projectId(),
-                "",
-                false,
-                512,
-                0.1,
-                "pipeline-summary"));
-        if (response.content() == null || response.content().isBlank()) {
-            throw new IllegalArgumentException("Pipeline summary model returned an empty response");
-        }
-        scmPort.postMergeRequestComment(task.projectId(), mrIid,
-                "### " + botIdentity.name() + " pipeline failure summary\n\n" + response.content().trim());
-
-        boolean eligibleBranch = mr.sourceBranch() != null
-                && mr.sourceBranch().startsWith(botIdentity.slug() + "/");
-        String autoFixLabel = botIdentity.label("auto-fix-ci");
-        boolean eligibleLabel = mr.labels().stream()
-                .anyMatch(label -> label != null && autoFixLabel.equalsIgnoreCase(label));
-        long attempts = attemptPort.countAttempts(task.projectId(), mrIid);
-        boolean eligibleCategory = category == FailureCategory.COMPILATION_ERROR
-                || category == FailureCategory.TEST_FAILURE;
+        long attempts;
+        String extractedLogs;
         boolean autoFixTriggered = false;
-        if ((eligibleBranch || eligibleLabel) && attempts < maxFixAttempts && eligibleCategory) {
-            autoFixTriggered = attemptPort.claimAttempt(task.projectId(), mrIid, maxFixAttempts);
+        try {
+            RepositoryContext context = rulesLoader.load(task.projectId());
+            RepositoryRules rules = context.rules();
+            if (!rules.enabledUseCases().pipelineFix()) {
+                LOGGER.info("Pipeline fix skipped (disabled in repository rules): projectId={}, mr=!{}, pipeline={}",
+                        task.projectId(), mrIid, pipelineId);
+                return RunStatus.SKIPPED;
+            }
+            MergeRequestDetails mr = scmPort.getMergeRequest(task.projectId(), mrIid);
+            List<String> failedJobIds = scmPort.getFailedJobIdsForPipeline(task.projectId(), pipelineId);
+            List<Result> failures = new ArrayList<>();
+            for (String jobId : failedJobIds) {
+                failures.add(logParser.parse(scmPort.getPipelineJobLog(task.projectId(), jobId)));
+            }
+            FailureCategory category = primaryCategory(failures);
+            extractedLogs = combineSummaries(failures);
+
+            ModelResponse response = promptPipeline.complete(new PromptInput(
+                    UseCaseType.PIPELINE_FIX,
+                    "Summarize the root cause of this GitLab pipeline failure concisely. "
+                            + "Use only the deterministic failure excerpts provided; do not infer missing details.",
+                    "gitlab_pipeline_failure",
+                    summaryPromptContent(mr.title(), pipelineId, extractedLogs),
+                    task.projectId(),
+                    "",
+                    false,
+                    512,
+                    0.1,
+                    "pipeline-summary"));
+            if (response.content() == null || response.content().isBlank()) {
+                throw new IllegalArgumentException("Pipeline summary model returned an empty response");
+            }
+            scmPort.postMergeRequestComment(task.projectId(), mrIid,
+                    "### " + botIdentity.name() + " pipeline failure summary\n\n" + response.content().trim());
+
+            boolean eligibleBranch = mr.sourceBranch() != null
+                    && mr.sourceBranch().startsWith(botIdentity.slug() + "/");
+            String autoFixLabel = botIdentity.label("auto-fix-ci");
+            boolean eligibleLabel = mr.labels().stream()
+                    .anyMatch(label -> label != null && autoFixLabel.equalsIgnoreCase(label));
+            attempts = attemptPort.countAttempts(task.projectId(), mrIid);
+            boolean eligibleCategory = category == FailureCategory.COMPILATION_ERROR
+                    || category == FailureCategory.TEST_FAILURE;
+            if ((eligibleBranch || eligibleLabel) && attempts < maxFixAttempts && eligibleCategory) {
+                autoFixTriggered = attemptPort.claimAttempt(task.projectId(), mrIid, maxFixAttempts);
+            }
+            LOGGER.info("Pipeline failure summarized: projectId={}, mr=!{}, pipeline={}, failedJobs={}, "
+                            + "category={}, sourceBranchEligible={}, labelEligible={} (label={}), "
+                            + "fixAttempts={}/{}, autoFixTriggered={}",
+                    task.projectId(), mrIid, pipelineId, failedJobIds.size(), category, eligibleBranch,
+                    eligibleLabel, autoFixLabel, attempts, maxFixAttempts, autoFixTriggered);
+        } catch (RuntimeException exception) {
+            failureNotifier.notifyMergeRequestFailure(
+                    task.projectId(), mrIid, "summarize pipeline #" + pipelineId + " failure", exception);
+            throw exception;
         }
-        LOGGER.info("Pipeline failure summarized: projectId={}, mr=!{}, pipeline={}, failedJobs={}, "
-                        + "category={}, sourceBranchEligible={}, labelEligible={} (label={}), "
-                        + "fixAttempts={}/{}, autoFixTriggered={}",
-                task.projectId(), mrIid, pipelineId, failedJobIds.size(), category, eligibleBranch,
-                eligibleLabel, autoFixLabel, attempts, maxFixAttempts, autoFixTriggered);
         if (autoFixTriggered) {
             return fixerService.fixPipelineFailure(
                     task.projectId(), mrIid, pipelineId, Math.toIntExact(attempts + 1), extractedLogs);

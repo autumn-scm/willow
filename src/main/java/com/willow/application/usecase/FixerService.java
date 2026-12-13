@@ -10,6 +10,7 @@ import com.willow.application.service.BotIdentity;
 import com.willow.application.service.PromptInput;
 import com.willow.application.service.PromptPipeline;
 import com.willow.application.service.RulesLoaderService;
+import com.willow.application.service.UseCaseFailureNotifier;
 import com.willow.application.service.WebhookTask;
 import com.willow.domain.model.DiffFile;
 import com.willow.domain.model.DiscussionThread;
@@ -76,6 +77,7 @@ public class FixerService {
     private final ObjectMapper objectMapper;
     private final Clock clock;
     private final BotIdentity botIdentity;
+    private final UseCaseFailureNotifier failureNotifier;
     private final int maxContextFiles;
     private final ConventionChecker conventionChecker = new ConventionChecker();
 
@@ -87,9 +89,23 @@ public class FixerService {
                         PipelineFixAttemptPort pipelineFixAttemptPort,
                         ObjectMapper objectMapper,
                         BotIdentity botIdentity,
+                        UseCaseFailureNotifier failureNotifier,
                         @Value("${willow.fixer.max-context-files:8}") int maxContextFiles) {
         this(scmPort, rulesLoader, promptPipeline, guardrails, pipelineFixAttemptPort, objectMapper,
-                botIdentity, maxContextFiles, Clock.systemUTC());
+                botIdentity, failureNotifier, maxContextFiles, Clock.systemUTC());
+    }
+
+    public FixerService(ScmPort scmPort,
+                        RulesLoaderService rulesLoader,
+                        PromptPipeline promptPipeline,
+                        GuardrailsService guardrails,
+                        PipelineFixAttemptPort pipelineFixAttemptPort,
+                        ObjectMapper objectMapper,
+                        BotIdentity botIdentity,
+                        int maxContextFiles) {
+        this(scmPort, rulesLoader, promptPipeline, guardrails, pipelineFixAttemptPort, objectMapper,
+                botIdentity, new UseCaseFailureNotifier(scmPort, guardrails, botIdentity),
+                maxContextFiles, Clock.systemUTC());
     }
 
     FixerService(ScmPort scmPort,
@@ -101,6 +117,21 @@ public class FixerService {
                  BotIdentity botIdentity,
                  int maxContextFiles,
                  Clock clock) {
+        this(scmPort, rulesLoader, promptPipeline, guardrails, pipelineFixAttemptPort, objectMapper,
+                botIdentity, new UseCaseFailureNotifier(scmPort, guardrails, botIdentity),
+                maxContextFiles, clock);
+    }
+
+    FixerService(ScmPort scmPort,
+                 RulesLoaderService rulesLoader,
+                 PromptPipeline promptPipeline,
+                 GuardrailsService guardrails,
+                 PipelineFixAttemptPort pipelineFixAttemptPort,
+                 ObjectMapper objectMapper,
+                 BotIdentity botIdentity,
+                 UseCaseFailureNotifier failureNotifier,
+                 int maxContextFiles,
+                 Clock clock) {
         this.scmPort = Objects.requireNonNull(scmPort, "scmPort must not be null");
         this.rulesLoader = Objects.requireNonNull(rulesLoader, "rulesLoader must not be null");
         this.promptPipeline = Objects.requireNonNull(promptPipeline, "promptPipeline must not be null");
@@ -109,6 +140,7 @@ public class FixerService {
                 pipelineFixAttemptPort, "pipelineFixAttemptPort must not be null");
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
         this.botIdentity = Objects.requireNonNull(botIdentity, "botIdentity must not be null");
+        this.failureNotifier = Objects.requireNonNull(failureNotifier, "failureNotifier must not be null");
         if (maxContextFiles < 0) {
             throw new IllegalArgumentException("maxContextFiles cannot be negative");
         }
@@ -118,6 +150,16 @@ public class FixerService {
 
     public RunStatus fixIssue(WebhookTask task) {
         requireUseCase(task, UseCaseType.ISSUE_FIX);
+        try {
+            return doFixIssue(task);
+        } catch (RuntimeException exception) {
+            failureNotifier.notifyIssueFailure(
+                    task.projectId(), task.targetIid(), "generate a fix for this issue", exception);
+            throw exception;
+        }
+    }
+
+    private RunStatus doFixIssue(WebhookTask task) {
         IssueDetails issue = scmPort.getIssue(task.projectId(), task.targetIid());
         RepositoryContext context = rulesLoader.load(task.projectId());
         RepositoryRules rules = context.rules();
@@ -175,6 +217,17 @@ public class FixerService {
 
     public RunStatus fixReviewComment(WebhookTask task) {
         requireUseCase(task, UseCaseType.COMMENT_FIX);
+        String discussionId = task.attributes().get("discussionId");
+        try {
+            return doFixReviewComment(task, discussionId);
+        } catch (RuntimeException exception) {
+            failureNotifier.notifyCommentFixFailure(
+                    task.projectId(), task.targetIid(), discussionId, exception);
+            throw exception;
+        }
+    }
+
+    private RunStatus doFixReviewComment(WebhookTask task, String discussionId) {
         RepositoryContext context = rulesLoader.load(task.projectId());
         if (!context.rules().enabledUseCases().commentFix()) {
             LOGGER.info("Comment fix skipped (disabled in repository rules): projectId={}, mr=!{}",
@@ -182,7 +235,6 @@ public class FixerService {
             return RunStatus.SKIPPED;
         }
         MergeRequestDetails mr = scmPort.getMergeRequest(task.projectId(), task.targetIid());
-        String discussionId = task.attributes().get("discussionId");
         String noteId = task.attributes().get("noteId");
         List<DiscussionThread> discussion = scmPort.getMergeRequestDiscussions(task.projectId(), task.targetIid())
                 .stream()
@@ -197,6 +249,12 @@ public class FixerService {
                 || mr.sourceBranch() == null || mr.sourceBranch().isBlank()) {
             LOGGER.info("Comment fix skipped (missing discussion context or file path): projectId={}, mr=!{}, discussionId={}",
                     task.projectId(), task.targetIid(), discussionId);
+            String skipReason = (mr.sourceBranch() == null || mr.sourceBranch().isBlank())
+                    ? "the merge request has no source branch"
+                    : (request == null
+                            ? "the review discussion context could not be found"
+                            : "no file path was found on this comment (comment-fix requires an inline diff comment on a file)");
+            failureNotifier.notifyCommentFixFailure(task.projectId(), task.targetIid(), discussionId, skipReason);
             return RunStatus.SKIPPED;
         }
         String branchName = commentFixBranchName(mr.iid(), discussionId);
@@ -217,6 +275,8 @@ public class FixerService {
         if (currentFile.isEmpty()) {
             LOGGER.info("Comment fix skipped (file not found on context branch): projectId={}, mr=!{}, branch={}, file={}",
                     task.projectId(), task.targetIid(), fileBranch, request.filePath());
+            failureNotifier.notifyCommentFixFailure(task.projectId(), task.targetIid(), discussionId,
+                    "file `" + request.filePath() + "` was not found on branch `" + fileBranch + "`");
             return RunStatus.SKIPPED;
         }
 
@@ -283,11 +343,25 @@ public class FixerService {
                 || attemptNumber < 1) {
             throw new IllegalArgumentException("Project, merge request, pipeline, and attempt identifiers are invalid");
         }
+        try {
+            return doFixPipelineFailure(projectId, mergeRequestIid, pipelineId, attemptNumber, failureTrace);
+        } catch (RuntimeException exception) {
+            failureNotifier.notifyMergeRequestFailure(
+                    projectId, mergeRequestIid, "fix pipeline #" + pipelineId + " failure", exception);
+            throw exception;
+        }
+    }
+
+    private RunStatus doFixPipelineFailure(
+            String projectId, String mergeRequestIid, String pipelineId, int attemptNumber, String failureTrace) {
         RepositoryContext context = rulesLoader.load(projectId);
         MergeRequestDetails mr = scmPort.getMergeRequest(projectId, mergeRequestIid);
         if (mr.sourceBranch() == null || mr.sourceBranch().isBlank()) {
             LOGGER.info("Pipeline auto-fix skipped (missing source branch): projectId={}, mr=!{}",
                     projectId, mergeRequestIid);
+            failureNotifier.notifyMergeRequestFailure(
+                    projectId, mergeRequestIid, "fix pipeline #" + pipelineId + " failure",
+                    "the merge request has no source branch");
             return RunStatus.SKIPPED;
         }
         List<DiffFile> diffs = scmPort.getMergeRequestDiffs(projectId, mergeRequestIid);

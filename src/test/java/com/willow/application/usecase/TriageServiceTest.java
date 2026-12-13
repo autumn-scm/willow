@@ -117,6 +117,22 @@ class TriageServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("invalid JSON");
         verify(scmPort, never()).updateIssueLabels(any(), any(), any(), any());
+        verify(scmPort).postIssueComment("project", "42",
+                "Team Helper was not able to triage this issue due to: Triage model returned invalid JSON");
+    }
+
+    @Test
+    void postsIssueFeedbackWhenModelCallFails() {
+        givenIssue("Unclassified issue", "No criteria.");
+        givenRules(RepositoryRules.defaults().triage());
+        when(promptPipeline.complete(any(PromptInput.class)))
+                .thenThrow(new IllegalStateException("Ollama unreachable"));
+
+        assertThatThrownBy(() -> service.handle(task()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Ollama unreachable");
+        verify(scmPort).postIssueComment("project", "42",
+                "Team Helper was not able to triage this issue due to: Ollama unreachable");
     }
 
     private void givenIssue(String title, String description) {
