@@ -32,9 +32,11 @@ providers and routes are configurable; the checked-in defaults use local Ollama.
 
 Work is dispatched asynchronously per target. Repeated webhook deliveries and
 duplicate work for the same issue, MR commit, note, or pipeline are deduplicated.
-The bot does not merge MRs automatically. LLM runs have token and EUR cost
-budgets; secrets and PII are redacted before prompts are sent, and external
-GitLab content is treated as untrusted input.
+The bot does not merge MRs automatically. Each run has token, EUR cost, and
+elapsed-time budgets. OpenTelemetry traces include the run and every model/tool
+port call, including an explicit reason when a budget stops a run. Secrets and
+PII are redacted before prompts are sent, and external GitLab content is treated
+as untrusted input.
 
 ## Architecture
 
@@ -208,6 +210,11 @@ feature/credential is unset unless noted.
 | `TRIVY_BIN` | `trivy` | Executable path/name for Trivy. |
 | `OTLP_METRICS_ENABLED` | `false` | Enables OpenTelemetry Protocol (OTLP) metrics export. |
 | `OTLP_METRICS_URL` | `http://localhost:4318/v1/metrics` | OTLP metrics endpoint. |
+| `OTLP_TRACING_ENABLED` | `true` | Enables OpenTelemetry trace export for atomic runs and model/tool calls. |
+| `OTLP_TRACING_ENDPOINT` | `http://localhost:4317` | OTLP gRPC endpoint for run, model, and tool traces. |
+
+The four `OTLP_*` variables are optional overrides: their defaults live only in
+`application.yml`, so they are intentionally not listed in `.env.example`.
 
 The scanner timeout can also be set in `application.yml` as
 `willow.scanners.timeout-seconds` (default `120`); scanner binaries can be
@@ -225,6 +232,10 @@ for non-secret application settings. Important settings include:
 - `willow.budgets.default-max-tokens-per-job` and
   `willow.budgets.default-max-cost-eur-per-job` — per-run LLM budgets (defaults
   `32000` tokens and `0.25` EUR).
+- `willow.budgets.default-max-duration-per-job` — maximum elapsed time for one
+  run (default `5m`); the dispatcher interrupts work at the deadline.
+- `willow.observability.otlp.endpoint` — OTLP gRPC collector endpoint; also
+  configurable through `OTLP_TRACING_ENDPOINT`.
 - `willow.budgets.max-pipeline-fix-attempts` — maximum automatic pipeline-fix
   attempts per MR (default `2`).
 - `willow.models.providers` and `willow.models.routing` — provider types,

@@ -1,11 +1,17 @@
 package com.willow.adapter.out.model;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.willow.domain.model.BudgetExceededException;
 import com.willow.domain.model.RunBudgetContext;
 import com.willow.domain.model.UseCaseType;
 import com.willow.domain.port.out.ModelPort;
 import com.willow.domain.port.out.ModelResponse;
 import com.willow.domain.port.out.PromptRequest;
+import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.api.trace.Tracer;
+import io.opentelemetry.context.Scope;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -25,6 +31,7 @@ public class ModelRouter implements ModelPort {
 
     private final Map<String, ModelProviderAdapter> providers;
     private final Map<String, ModelRoutingProperties.Route> routes;
+    private final Tracer tracer;
     private final Map<UseCaseType, String> useCaseRoutes = new EnumMap<>(UseCaseType.class);
 
     {
@@ -37,13 +44,22 @@ public class ModelRouter implements ModelPort {
     }
 
     @Autowired
+    public ModelRouter(ModelRoutingProperties properties, ObjectMapper objectMapper, Tracer tracer) {
+        this(properties, createProviders(properties, objectMapper), tracer);
+    }
+
     public ModelRouter(ModelRoutingProperties properties, ObjectMapper objectMapper) {
-        this(properties, createProviders(properties, objectMapper));
+        this(properties, objectMapper, OpenTelemetry.noop().getTracer("com.willow"));
     }
 
     ModelRouter(ModelRoutingProperties properties, Map<String, ModelProviderAdapter> providers) {
+        this(properties, providers, OpenTelemetry.noop().getTracer("com.willow"));
+    }
+
+    ModelRouter(ModelRoutingProperties properties, Map<String, ModelProviderAdapter> providers, Tracer tracer) {
         this.routes = properties.routing();
         this.providers = Map.copyOf(providers);
+        this.tracer = tracer;
         for (Map.Entry<String, ModelRoutingProperties.Route> entry : routes.entrySet()) {
             if (!this.providers.containsKey(entry.getValue().provider())) {
                 throw new IllegalArgumentException("Unknown model provider '"
@@ -63,32 +79,65 @@ public class ModelRouter implements ModelPort {
                     + "' configured for route " + routeName);
         }
 
-        if (RunBudgetContext.CURRENT.isBound()) {
-            RunBudgetContext.CURRENT.get().assertWithinBudget();
+        Span span = tracer.spanBuilder("willow.model.call")
+                .startSpan();
+        span.setAttribute("willow.use_case", request.useCase().name());
+        span.setAttribute("willow.model.route", routeName);
+        span.setAttribute("willow.model.provider", route.provider());
+        span.setAttribute("willow.model.name", route.model());
+        try (Scope ignored = span.makeCurrent()) {
+            RunBudgetContext budget = RunBudgetContext.CURRENT.isBound()
+                    ? RunBudgetContext.CURRENT.get()
+                    : null;
+            PromptRequest boundedRequest = request;
+            if (budget != null) {
+                budget.assertWithinBudget();
+                int remainingOutputTokens = (int) Math.min(Integer.MAX_VALUE, budget.remainingTokens());
+                boundedRequest = new PromptRequest(request.useCase(), request.systemPrompt(), request.userPrompt(),
+                        request.expectJson(), Math.min(request.maxOutputTokens(), remainingOutputTokens),
+                        request.temperature(), request.modelRoute());
+            }
+            LOGGER.info("Calling LLM: useCase={}, route={}, provider={}, model={}",
+                    request.useCase(), routeName, route.provider(), route.model());
+            ProviderModelResponse response = provider.complete(boundedRequest, route.model());
+            double costEur = (response.inputTokens() / 1000.0 * route.costEurPer1kIn())
+                    + (response.outputTokens() / 1000.0 * route.costEurPer1kOut());
+            if (!Double.isFinite(costEur)) {
+                throw new IllegalStateException("Model route produced a non-finite EUR cost: " + routeName);
+            }
+            span.setAttribute("gen_ai.usage.input_tokens", response.inputTokens());
+            span.setAttribute("gen_ai.usage.output_tokens", response.outputTokens());
+            span.setAttribute("willow.cost.eur", costEur);
+            span.setAttribute("willow.model.latency_ms", response.latencyMs());
+            if (budget != null) {
+                budget.recordUsage(route.model(), response.inputTokens(), response.outputTokens(), costEur);
+                budget.assertWithinBudget();
+            }
+            LOGGER.info("LLM response: route={}, tokens={}/{}, costEur={}, latencyMs={}",
+                    routeName, response.inputTokens(), response.outputTokens(),
+                    String.format(Locale.ROOT, "%.4f", costEur), response.latencyMs());
+            span.setStatus(StatusCode.OK);
+            return new ModelResponse(
+                    response.content(),
+                    route.provider(),
+                    route.model(),
+                    response.inputTokens(),
+                    response.outputTokens(),
+                    costEur,
+                    response.latencyMs());
+        } catch (RuntimeException exception) {
+            span.setAttribute("error.type", exception.getClass().getName());
+            span.setStatus(StatusCode.ERROR, exception instanceof BudgetExceededException
+                    ? exception.getMessage()
+                    : exception.getClass().getSimpleName());
+            if (exception instanceof BudgetExceededException) {
+                span.setAttribute("willow.budget.exceeded", true);
+                span.setAttribute("willow.budget.reason", exception.getMessage());
+            }
+            throw exception;
+        } finally {
+            span.end();
         }
-        LOGGER.info("Calling LLM: useCase={}, route={}, provider={}, model={}",
-                request.useCase(), routeName, route.provider(), route.model());
-        ProviderModelResponse response = provider.complete(request, route.model());
-        double costEur = (response.inputTokens() / 1000.0 * route.costEurPer1kIn())
-                + (response.outputTokens() / 1000.0 * route.costEurPer1kOut());
-        if (!Double.isFinite(costEur)) {
-            throw new IllegalStateException("Model route produced a non-finite EUR cost: " + routeName);
-        }
-        if (RunBudgetContext.CURRENT.isBound()) {
-            RunBudgetContext.CURRENT.get().recordUsage(
-                    route.model(), response.inputTokens(), response.outputTokens(), costEur);
-        }
-        LOGGER.info("LLM response: route={}, tokens={}/{}, costEur={}, latencyMs={}",
-                routeName, response.inputTokens(), response.outputTokens(),
-                String.format(Locale.ROOT, "%.4f", costEur), response.latencyMs());
-        return new ModelResponse(
-                response.content(),
-                route.provider(),
-                route.model(),
-                response.inputTokens(),
-                response.outputTokens(),
-                costEur,
-                response.latencyMs());
     }
 
     @Override

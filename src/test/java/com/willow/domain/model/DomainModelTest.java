@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.time.Duration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -88,6 +89,16 @@ class DomainModelTest {
                     .isInstanceOf(BudgetExceededException.class)
                     .hasMessageContaining("Token budget exceeded");
         });
+    }
+
+    @Test
+    void runBudgetContextEnforcesElapsedTime() throws InterruptedException {
+        RunBudgetContext context = new RunBudgetContext(1000, 0.25, Duration.ofMillis(1));
+        Thread.sleep(10);
+
+        assertThatThrownBy(context::assertWithinBudget)
+                .isInstanceOf(BudgetExceededException.class)
+                .hasMessage("Time budget exceeded");
     }
 
     @Test

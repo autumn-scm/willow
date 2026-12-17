@@ -2,6 +2,7 @@ package com.willow.domain.model;
 
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.time.Duration;
 
 /**
  * Per-run budget and usage accumulator bound via Java 25 {@link ScopedValue}.
@@ -14,20 +15,31 @@ public final class RunBudgetContext {
 
     private final int maxTokensPerJob;
     private final double maxCostEurPerJob;
+    private final long maxDurationNanos;
+    private final long deadlineNanos;
     private final Set<String> modelsUsed = new LinkedHashSet<>();
     private int tokensInput;
     private int tokensOutput;
     private double costEur;
 
     public RunBudgetContext(int maxTokensPerJob, double maxCostEurPerJob) {
+        this(maxTokensPerJob, maxCostEurPerJob, Duration.ofMinutes(5));
+    }
+
+    public RunBudgetContext(int maxTokensPerJob, double maxCostEurPerJob, Duration maxDuration) {
         if (maxTokensPerJob < 0) {
             throw new IllegalArgumentException("maxTokensPerJob must be >= 0");
         }
         if (maxCostEurPerJob < 0.0) {
             throw new IllegalArgumentException("maxCostEurPerJob must be >= 0.0");
         }
+        if (maxDuration == null || maxDuration.isNegative() || maxDuration.isZero()) {
+            throw new IllegalArgumentException("maxDuration must be positive");
+        }
         this.maxTokensPerJob = maxTokensPerJob;
         this.maxCostEurPerJob = maxCostEurPerJob;
+        this.maxDurationNanos = maxDuration.toNanos();
+        this.deadlineNanos = System.nanoTime() + maxDurationNanos;
     }
 
     public synchronized void assertWithinBudget() {
@@ -38,6 +50,13 @@ public final class RunBudgetContext {
         if (totalTokens() >= maxTokensPerJob) {
             throw new BudgetExceededException(
                     "Token budget exceeded: %d >= %d".formatted(totalTokens(), maxTokensPerJob));
+        }
+        assertWithinTimeBudget();
+    }
+
+    public void assertWithinTimeBudget() {
+        if (remainingNanos() == 0) {
+            throw new BudgetExceededException("Time budget exceeded");
         }
     }
 
@@ -76,5 +95,17 @@ public final class RunBudgetContext {
 
     public double maxCostEurPerJob() {
         return maxCostEurPerJob;
+    }
+
+    public long remainingTokens() {
+        return Math.max(0, maxTokensPerJob - totalTokens());
+    }
+
+    public long remainingNanos() {
+        return Math.max(0, deadlineNanos - System.nanoTime());
+    }
+
+    public long maxDurationMillis() {
+        return maxDurationNanos / 1_000_000;
     }
 }

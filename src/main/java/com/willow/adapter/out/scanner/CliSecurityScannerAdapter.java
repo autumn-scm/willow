@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.willow.domain.model.SecurityFinding;
 import com.willow.domain.model.SecurityFinding.Scanner;
 import com.willow.domain.port.out.SecurityScannerPort;
+import com.willow.domain.model.BudgetExceededException;
+import com.willow.domain.model.RunBudgetContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -154,9 +156,11 @@ public class CliSecurityScannerAdapter implements SecurityScannerPort {
             return null;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            LOGGER.warn("Interrupted while executing {} scanner", scannerName);
-            errors.add(scannerName + " execution was interrupted");
-            return null;
+            if (RunBudgetContext.CURRENT.isBound()
+                    && RunBudgetContext.CURRENT.get().remainingNanos() == 0) {
+                throw new BudgetExceededException("Time budget exceeded while running " + scannerName);
+            }
+            throw new IllegalStateException("Interrupted while executing " + scannerName, e);
         }
     }
 
@@ -336,7 +340,15 @@ public class CliSecurityScannerAdapter implements SecurityScannerPort {
             } catch (IOException ignored) {
             }
         });
-        boolean finished = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        boolean finished;
+        try {
+            finished = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException exception) {
+            process.destroyForcibly();
+            outReader.interrupt();
+            errReader.interrupt();
+            throw exception;
+        }
         if (!finished) {
             process.destroyForcibly();
             outReader.join(1000);

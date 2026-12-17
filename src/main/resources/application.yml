@@ -27,7 +27,6 @@ management:
             export:
                 enabled: ${OTLP_METRICS_ENABLED:false}
                 url: ${OTLP_METRICS_URL:http://localhost:4318/v1/metrics}
-
 willow:
     identity:
         name: ${WILLOW_BOT_NAME:Willow}
@@ -53,7 +52,12 @@ willow:
     budgets:
         default-max-tokens-per-job: 32000
         default-max-cost-eur-per-job: 0.25
+        default-max-duration-per-job: 5m
         max-pipeline-fix-attempts: 2
+    observability:
+        otlp:
+            enabled: ${OTLP_TRACING_ENABLED:true}
+            endpoint: ${OTLP_TRACING_ENDPOINT:http://localhost:4317}
     models:
         providers:
             local-ollama:

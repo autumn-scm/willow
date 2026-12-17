@@ -251,6 +251,22 @@ class AdapterContractTest {
     }
 
     @Test
+    void modelRouterCapsOutputToRemainingTokensAndStopsOnProviderOverrun() {
+        ModelRouter router = new ModelRouter(modelProperties(baseUrl + "/v1"), objectMapper);
+        RunBudgetContext budget = new RunBudgetContext(2_500, 1.0);
+        budget.recordUsage("prior", 2_000, 0, 0.0);
+
+        assertThatThrownBy(() -> ScopedValue.where(RunBudgetContext.CURRENT, budget)
+                .call(() -> router.complete(new PromptRequest(
+                        UseCaseType.MR_REVIEW, "system", "prompt", false, 800, 0.0))))
+                .isInstanceOf(com.willow.domain.model.BudgetExceededException.class)
+                .hasMessageContaining("Token budget exceeded");
+
+        assertThat(request("POST", "/v1/chat/completions").body()).contains("\"max_tokens\":500");
+        assertThat(budget.totalTokens()).isEqualTo(5_000);
+    }
+
+    @Test
     void openAiCompatibleAdapterRejectsResponsesWithoutUsageMetrics() {
         ModelRouter router = new ModelRouter(modelProperties(baseUrl + "/v1-no-usage"), objectMapper);
 

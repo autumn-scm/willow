@@ -5,17 +5,26 @@ import com.willow.adapter.in.worker.AtomicTaskDispatcher;
 import com.willow.adapter.in.web.WebhookController;
 import com.willow.application.service.WebhookTask;
 import com.willow.application.service.WebhookTaskHandler;
+import com.willow.domain.port.out.TrackerPort;
 import com.willow.domain.model.RunBudgetContext;
 import com.willow.domain.model.RunStatus;
 import com.willow.domain.model.UseCaseType;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.trace.Tracer;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
+import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -36,9 +45,14 @@ import static org.assertj.core.api.Assertions.assertThat;
         classes = WillowApplication.class,
         properties = {
                 "willow.security.gitlab-webhook-secret=test-webhook-secret",
-                "willow.budgets.default-max-cost-eur-per-job=0"
+                "willow.budgets.default-max-cost-eur-per-job=0",
+                "willow.budgets.default-max-duration-per-job=2s",
+                "willow.observability.otlp.enabled=false"
         })
-@Import(WebhookIntakeTest.HandlerConfiguration.class)
+@Import({
+        WebhookIntakeTest.HandlerConfiguration.class,
+        WebhookIntakeTest.HandlerConfiguration.TraceConfiguration.class
+})
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class WebhookIntakeTest {
 
@@ -65,9 +79,16 @@ class WebhookIntakeTest {
     @Autowired
     private BlockingQueue<WebhookTask> handledTasks;
 
+    @Autowired
+    private InMemorySpanExporter spanExporter;
+
+    @Autowired
+    private TrackerPort trackerPort;
+
     @BeforeEach
     void clearTasks() {
         handledTasks.clear();
+        spanExporter.reset();
     }
 
     @Test
@@ -76,6 +97,17 @@ class WebhookIntakeTest {
                 .isEqualTo(401);
         assertThat(postWebhook("test-webhook-secret", "Issue Hook", null, "{").getStatusCode().value())
                 .isEqualTo(400);
+    }
+
+    @Test
+    void createsAnOpenTelemetrySpanForOutboundToolCalls() {
+        trackerPort.isEnabled();
+
+        assertThat(spanExporter.getFinishedSpanItems()).anySatisfy(span -> {
+            assertThat(span.getName()).isEqualTo("willow.tool.isEnabled");
+            assertThat(span.getAttributes().get(AttributeKey.stringKey("willow.port")))
+                    .isEqualTo("TrackerPort");
+        });
     }
 
     @Test
@@ -341,14 +373,63 @@ class WebhookIntakeTest {
         awaitKpi("BUDGET_EXCEEDED");
     }
 
+    @Test
+    void interruptsRunsThatExceedTheTimeBudgetAndPersistsTheBudgetStatus() throws Exception {
+        CountDownLatch actionCalled = new CountDownLatch(1);
+        AtomicBoolean interrupted = new AtomicBoolean();
+        WebhookTask task = new WebhookTask(
+                UseCaseType.MR_REVIEW, "dispatcher-time-test", "MERGE_REQUEST", "time-budget",
+                "time-budget-lock", Map.of());
+
+        dispatcher.dispatch(task, () -> {
+            actionCalled.countDown();
+            try {
+                new CountDownLatch(1).await();
+            } catch (InterruptedException exception) {
+                interrupted.set(true);
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Task interrupted at its time budget", exception);
+            }
+            return RunStatus.COMPLETED;
+        });
+
+        assertThat(actionCalled.await(3, TimeUnit.SECONDS)).isTrue();
+        awaitKpi("BUDGET_EXCEEDED", "dispatcher-time-test", "time-budget");
+        assertThat(interrupted).isTrue();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (spanExporter.getFinishedSpanItems().stream()
+                .noneMatch(span -> span.getName().equals("willow.task")
+                        && span.getAttributes().get(AttributeKey.booleanKey("willow.budget.exceeded")))) {
+            if (System.nanoTime() >= deadline) {
+                break;
+            }
+            Thread.sleep(10);
+        }
+        assertThat(spanExporter.getFinishedSpanItems()).anySatisfy(span -> {
+            assertThat(span.getName()).isEqualTo("willow.task");
+            assertThat(span.getAttributes().get(AttributeKey.stringKey("willow.budget.reason")))
+                    .contains("Time budget exceeded");
+        });
+    }
+
     private void awaitKpi(String expectedStatus) throws InterruptedException {
+        awaitKpi(expectedStatus, "dispatcher-test", null);
+    }
+
+    private void awaitKpi(String expectedStatus, String projectId, String targetIid) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
         while (System.nanoTime() < deadline) {
-            Integer count = jdbcClient.sql("""
-                            SELECT COUNT(*) FROM kpi_logs
-                            WHERE project_id = 'dispatcher-test' AND status = :status
-                            """)
-                    .param("status", expectedStatus)
+            String sql = """
+                    SELECT COUNT(*) FROM kpi_logs
+                    WHERE project_id = :projectId AND status = :status
+                    """ + (targetIid == null ? "" : " AND target_iid = :targetIid");
+            var query = jdbcClient.sql(sql)
+                    .param("projectId", projectId)
+                    .param("status", expectedStatus);
+            if (targetIid != null) {
+                query = query.param("targetIid", targetIid);
+            }
+            Integer count = query
                     .query(Integer.class)
                     .single();
             if (count > 0) {
@@ -356,11 +437,14 @@ class WebhookIntakeTest {
             }
             Thread.sleep(10);
         }
-        assertThat(jdbcClient.sql("""
-                        SELECT status FROM kpi_logs
-                        WHERE project_id = 'dispatcher-test'
-                        ORDER BY created_at DESC LIMIT 1
-                        """)
+        String latestSql = "SELECT status FROM kpi_logs WHERE project_id = :projectId"
+                + (targetIid == null ? "" : " AND target_iid = :targetIid")
+                + " ORDER BY created_at DESC LIMIT 1";
+        var query = jdbcClient.sql(latestSql).param("projectId", projectId);
+        if (targetIid != null) {
+            query = query.param("targetIid", targetIid);
+        }
+        assertThat(query
                 .query(String.class)
                 .optional())
                 .contains(expectedStatus);
@@ -449,6 +533,31 @@ class WebhookIntakeTest {
                     return RunStatus.COMPLETED;
                 }
             };
+        }
+
+        @TestConfiguration
+        static class TraceConfiguration {
+
+            @Bean
+            InMemorySpanExporter testSpanExporter() {
+                return InMemorySpanExporter.create();
+            }
+
+            @Bean(destroyMethod = "close")
+            SdkTracerProvider testTracerProvider(InMemorySpanExporter exporter) {
+                return SdkTracerProvider.builder()
+                        .addSpanProcessor(SimpleSpanProcessor.create(exporter))
+                        .build();
+            }
+
+            @Bean
+            @Primary
+            Tracer testTracer(SdkTracerProvider provider) {
+                return OpenTelemetrySdk.builder()
+                        .setTracerProvider(provider)
+                        .build()
+                        .getTracer("com.willow.test");
+            }
         }
     }
 }

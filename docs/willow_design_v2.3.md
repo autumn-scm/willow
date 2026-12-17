@@ -150,7 +150,12 @@ willow:
     budgets:
         default-max-tokens-per-job: 32000
         default-max-cost-eur-per-job: 0.25
+        default-max-duration-per-job: 5m
         max-pipeline-fix-attempts: 2
+    observability:
+        otlp:
+            enabled: ${OTLP_TRACING_ENABLED:true}
+            endpoint: ${OTLP_TRACING_ENDPOINT:http://localhost:4317}
     models:
         providers:
             local-ollama:
@@ -535,7 +540,8 @@ Every prompt constructed by `PromptPipeline` **must** pass through `GuardrailsSe
 
 - **Atomic Execution & Budget Guard (`RunBudgetContext`):**
 - Scoped via Java 25 `ScopedValue<RunBudgetContext>` for the duration of the run.
-- Before every `ModelPort.complete(...)` call, checks `context.costEur() >= budgetCostEur` or `context.totalTokens() >= maxTokensPerJob`. If exceeded, throws `BudgetExceededException`, terminates the run cleanly, and records `BUDGET_EXCEEDED` in `kpi_logs`.
+- Before every model call, checks token, EUR, and elapsed-time budgets; outbound tool-port calls check elapsed time before and after execution. Model output tokens are capped to the remaining per-run token allowance, and returned token usage is checked immediately.
+- Each run has a configurable `default-max-duration-per-job` deadline (default `5m`). The dispatcher bounds target-lock waiting by the remaining time and interrupts the worker at the deadline. Exceeding any budget throws `BudgetExceededException`, terminates the run, and records `BUDGET_EXCEEDED` in `kpi_logs`.
 - At the end of the `try / catch / finally` block, writes one summary row into SQLite `kpi_logs` (`status`, `tokens_input`, `tokens_output`, `cost_eur`, `duration_ms`, `decision_summary`). If the container crashes mid-flight, nothing is left in a half-baked state; the user can re-trigger via the configured bot mention or webhook retry.
 
 ### 8.3 Stateless Forge Markers (Using GitLab Comments as State)
@@ -669,6 +675,7 @@ Instead of storing review/security state in a local database, the bot embeds inv
 - `GET /dashboard` — Server-rendered HTML overview (Thymeleaf + HTMX) querying SQLite `kpi_logs` and `kpi_feedback_events` to show weekly cost in **EUR (`€`)**, token usage, runs by use case/status, and KPI summary cards.
 - `GET /api/metrics/summary?projectId=...&weeks=4` — JSON API for external reporting (all monetary figures in EUR).
 - Micrometer gauges/counters exported via `/actuator/prometheus` and OTLP for Colruyt's Grafana/Kibana.
+- OpenTelemetry exports a `willow.task` span for each atomic run and child spans for every model, SCM, tracker, and security-scanner port call. Spans record operation, use case, token/cost/duration totals, and an explicit `willow.budget.reason` plus error status when a run exceeds a budget. Configure `OTLP_TRACING_ENDPOINT` for the OTLP gRPC collector (default `http://localhost:4317`); prompts, responses, credentials, and tool arguments are never span attributes.
 
 ---
 
