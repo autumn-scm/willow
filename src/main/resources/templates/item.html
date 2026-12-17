@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title th:text="${item.label + ' - Willow'}">Willow item</title>
+    <link rel="stylesheet" th:href="@{/dashboard.css}" />
+    <script th:src="@{/theme.js}"></script>
+  </head>
+  <body>
+    <main>
+      <nav>
+        <a th:href="@{/dashboard}">Overview</a>
+        <a th:href="@{/dashboard/tasks}">All tasks</a>
+        <button type="button" class="theme-toggle" data-theme-toggle aria-pressed="false"></button>
+      </nav>
+      <h1 th:text="${item.label}"></h1>
+      <p>
+        <span th:text="${'Project ' + item.project}"></span>
+        <a
+          th:if="${item.link}"
+          th:href="${item.link.url}"
+          th:text="${item.link.label}"
+          target="_blank"
+          rel="noopener noreferrer"
+        ></a>
+      </p>
+      <div class="cards">
+        <div class="card">
+          Total cost<strong th:text="${'€' + #numbers.formatDecimal(item.costEur, 1, 4)}"></strong>
+        </div>
+        <div class="card">Runs<strong th:text="${#lists.size(item.runs)}"></strong></div>
+        <div class="card">
+          Tokens in / out<strong th:text="${item.tokensInput + ' / ' + item.tokensOutput}"></strong>
+        </div>
+        <div class="card">Total run time<strong th:text="${item.durationMs + ' ms'}"></strong></div>
+      </div>
+
+      <section class="run" th:each="run : ${item.runs}">
+        <h2 th:text="${run.task.useCase + ' - ' + run.task.createdAt + ' UTC'}"></h2>
+        <p>
+          <span
+            th:text="${run.task.status}"
+            th:classappend="${run.task.status == 'FAILED' or run.task.status == 'BUDGET_EXCEEDED'} ? 'failed'"
+          ></span>
+          <span
+            th:text="${'· €' + #numbers.formatDecimal(run.task.costEur, 1, 4) + ' · ' + run.task.durationMs + ' ms · ' + run.task.models}"
+          ></span>
+        </p>
+        <p class="muted" th:text="${run.task.decision}"></p>
+        <div class="table-wrap" th:unless="${#lists.isEmpty(run.steps)}">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Step</th>
+                <th>Type</th>
+                <th>Result</th>
+                <th>Duration</th>
+                <th>Tokens in / out</th>
+                <th>Cost (EUR)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr th:each="step : ${run.steps}">
+                <td th:text="${step.seq}"></td>
+                <td th:text="${step.port + '.' + step.operation + (step.model == null ? '' : ' (' + step.model + ')')}"></td>
+                <td th:text="${step.callType}"></td>
+                <td
+                  th:text="${step.status + (step.errorType == null ? '' : ': ' + step.errorType)}"
+                  th:classappend="${step.status == 'FAILED'} ? 'failed'"
+                ></td>
+                <td th:text="${step.durationMs + ' ms'}"></td>
+                <td th:text="${step.tokensInput + ' / ' + step.tokensOutput}"></td>
+                <td th:text="${'€' + #numbers.formatDecimal(step.costEur, 1, 4)}"></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="muted" th:if="${#lists.isEmpty(run.steps)}">
+          No steps recorded for this run: it made no model or GitLab calls, or it predates step logging.
+        </p>
+      </section>
+    </main>
+  </body>
+</html>

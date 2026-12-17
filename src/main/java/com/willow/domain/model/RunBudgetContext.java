@@ -1,6 +1,8 @@
 package com.willow.domain.model;
 
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 import java.time.Duration;
 
@@ -21,6 +23,10 @@ public final class RunBudgetContext {
     private int tokensInput;
     private int tokensOutput;
     private double costEur;
+    private final List<RunStep> steps = new ArrayList<>();
+    private String resolvedMergeRequestIid;
+    private String proposedMergeRequestIid;
+    private boolean fixAttempt;
 
     public RunBudgetContext(int maxTokensPerJob, double maxCostEurPerJob) {
         this(maxTokensPerJob, maxCostEurPerJob, Duration.ofMinutes(5));
@@ -67,6 +73,41 @@ public final class RunBudgetContext {
         this.tokensInput += Math.max(0, inputTokens);
         this.tokensOutput += Math.max(0, outputTokens);
         this.costEur += Math.max(0.0, callCostEur);
+    }
+
+    public synchronized void recordStep(RunStep step) {
+        steps.add(step);
+    }
+
+    public synchronized List<RunStep> steps() {
+        return List.copyOf(steps);
+    }
+
+    /** For runs whose webhook did not name the merge request (branch pipelines). */
+    public synchronized void resolveMergeRequest(String mergeRequestIid) {
+        this.resolvedMergeRequestIid = mergeRequestIid;
+    }
+
+    public synchronized String resolvedMergeRequestIid() {
+        return resolvedMergeRequestIid;
+    }
+
+    public synchronized void markFixAttempt() {
+        this.fixAttempt = true;
+    }
+
+    public synchronized boolean fixAttempt() {
+        return fixAttempt;
+    }
+
+    /** The merge request this run's fix was opened as, or committed to. */
+    public synchronized void proposeMergeRequest(String mergeRequestIid) {
+        this.fixAttempt = true;
+        this.proposedMergeRequestIid = mergeRequestIid;
+    }
+
+    public synchronized String proposedMergeRequestIid() {
+        return proposedMergeRequestIid;
     }
 
     public synchronized int tokensInput() {

@@ -5,6 +5,7 @@ import com.willow.application.port.out.WebhookTaskDispatchPort;
 import com.willow.domain.model.BudgetExceededException;
 import com.willow.domain.model.RunBudgetContext;
 import com.willow.domain.model.RunStatus;
+import com.willow.domain.model.RunStep;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
@@ -311,16 +312,31 @@ public class AtomicTaskDispatcher implements WebhookTaskDispatchPort {
             String decisionSummary) {
         String modelsUsed = formatModelsUsed(budget);
 
+        String runId = UUID.randomUUID().toString();
+        String mergeRequestIid = budget.resolvedMergeRequestIid() != null
+                ? budget.resolvedMergeRequestIid()
+                : task.attributes().get("mergeRequestIid");
+
         jdbcClient.sql("""
                         INSERT INTO kpi_logs (
+                            item_type, item_iid, project_path, project_web_url,
+                            proposed_merge_request_iid, fix_attempt,
                             id, project_id, use_case, target_type, target_iid, status, model_used,
                             tokens_input, tokens_output, cost_eur, duration_ms, decision_summary
                         ) VALUES (
+                            :itemType, :itemIid, :projectPath, :projectWebUrl,
+                            :proposedMergeRequestIid, :fixAttempt,
                             :id, :projectId, :useCase, :targetType, :targetIid, :status, :modelUsed,
                             :tokensInput, :tokensOutput, :costEur, :durationMs, :decisionSummary
                         )
                         """)
-                .param("id", UUID.randomUUID().toString())
+                .param("itemType", mergeRequestIid == null ? task.targetType() : "MERGE_REQUEST")
+                .param("itemIid", mergeRequestIid == null ? task.targetIid() : mergeRequestIid)
+                .param("projectPath", task.attributes().get("projectPath"))
+                .param("projectWebUrl", task.attributes().get("projectWebUrl"))
+                .param("proposedMergeRequestIid", budget.proposedMergeRequestIid())
+                .param("fixAttempt", budget.fixAttempt() ? 1 : 0)
+                .param("id", runId)
                 .param("projectId", task.projectId())
                 .param("useCase", task.useCase().name())
                 .param("targetType", task.targetType())
@@ -333,6 +349,32 @@ public class AtomicTaskDispatcher implements WebhookTaskDispatchPort {
                 .param("durationMs", durationMs)
                 .param("decisionSummary", decisionSummary)
                 .update();
+
+        int sequence = 0;
+        for (RunStep step : budget.steps()) {
+            jdbcClient.sql("""
+                            INSERT INTO kpi_run_steps (
+                                run_id, seq, call_type, port, operation, status, error_type, model,
+                                tokens_input, tokens_output, cost_eur, duration_ms
+                            ) VALUES (
+                                :runId, :seq, :callType, :port, :operation, :status, :errorType, :model,
+                                :tokensInput, :tokensOutput, :costEur, :durationMs
+                            )
+                            """)
+                    .param("runId", runId)
+                    .param("seq", ++sequence)
+                    .param("callType", step.callType())
+                    .param("port", step.port())
+                    .param("operation", step.operation())
+                    .param("status", step.status())
+                    .param("errorType", step.errorType())
+                    .param("model", step.model())
+                    .param("tokensInput", step.tokensInput())
+                    .param("tokensOutput", step.tokensOutput())
+                    .param("costEur", step.costEur())
+                    .param("durationMs", step.durationMs())
+                    .update();
+        }
     }
 
 }

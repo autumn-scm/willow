@@ -192,7 +192,11 @@ public class WebhookController {
                 text(attributes.path("status")),
                 text(attributes.path("id")),
                 firstText(payload.at("/merge_request/iid"), attributes.path("merge_request_iid")),
-                firstText(attributes.path("ref"), payload.path("ref")));
+                firstText(attributes.path("ref"), payload.path("ref")),
+                text(payload.at("/project/path_with_namespace")),
+                text(payload.at("/project/web_url")),
+                text(attributes.path("source_branch")),
+                text(attributes.at("/last_commit/message")));
     }
 
     private static List<String> labels(JsonNode labels) {

@@ -261,7 +261,7 @@ CREATE TABLE kpi_feedback_events (
     id TEXT PRIMARY KEY,                         -- Application-generated UUIDv7 string
     project_id TEXT NOT NULL,
     target_iid TEXT,
-    metric_type TEXT NOT NULL,                   -- 'TRIAGE_OVERRIDDEN' | 'COMMENT_RESOLVED' | 'COMMENT_DISMISSED' | 'MR_MERGED' | 'GUARDRAIL_REDACTION'
+    metric_type TEXT NOT NULL,                   -- 'TRIAGE_OVERRIDDEN' | 'COMMENT_RESOLVED' | 'COMMENT_DISMISSED' | 'MR_MERGED' | 'GUARDRAIL_REDACTION' (also 'MR_HUMAN_EDITED')
     metric_value REAL NOT NULL DEFAULT 1.0,
     detail_tag TEXT,                             -- e.g. 'GITLAB_TOKEN', 'team::payments' (never stores secrets)
     recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -270,6 +270,8 @@ CREATE TABLE kpi_feedback_events (
 CREATE INDEX idx_kpi_feedback_project_time ON kpi_feedback_events (project_id, recorded_at DESC);
 
 ```
+
+Migration `V2__run_steps_and_gitlab_links.sql` adds `item_type`, `item_iid`, `project_path` and `project_web_url` to `kpi_logs`, and a `kpi_run_steps` table with one row per outbound model or tool call (operation, status, error type, model, tokens, EUR cost, duration). It is a log for the dashboard drill-down, not a checkpoint store: runs are never resumed from it, and it holds no arguments, prompts or responses.
 
 _(Note: A lightweight daily `@Scheduled` cleanup job deletes rows from `processed_events` older than 7 days to keep `willow.db` tiny.)_
 
@@ -672,12 +674,13 @@ Instead of storing review/security state in a local database, the bot embeds inv
 1. **Cost per Job & per Merged Fix (EUR):** Sum of `kpi_logs.cost_eur` grouped by `use_case`, `project_id`, and ISO week, displayed in **EUR (`€`)**.
 2. **Triage Accuracy:** Ratio of `TRIAGE` runs where human users did _not_ remove Willow's assigned `team::*` or `priority::*` labels within 7 days (tracked via `Issue Hook` label diffing -> `TRIAGE_OVERRIDDEN`).
 3. **Review Usefulness:** Ratio of Willow inline MR comments marked `resolved` vs `dismissed`/deleted (tracked via `Note Hook` / MR state -> `COMMENT_RESOLVED` / `COMMENT_DISMISSED`).
-4. **Fix Rate:** Percentage of `<bot-slug>/*` MRs that reach `merged` state without human rewrite (`MR_MERGED`).
+4. **Fix Rate:** Percentage of the fix MRs Willow opened in the reporting period (`kpi_logs.proposed_merge_request_iid`) that reach `merged` state (`MR_MERGED`, whenever that happens) without anyone else pushing to them (`MR_HUMAN_EDITED`, detected only when `GITLAB_BOT_USERNAME` is set). **Cost per merged fix** is the cost of all runs on those MRs, plus the period's fix runs that produced no MR, divided by the MRs counted as merged. Both are empty when the divisor is zero.
 5. **Guardrail Effectiveness:** Count of redacted secrets/PII (`GUARDRAIL_REDACTION`) and `0` leaked secrets verified by Gitleaks.
 
 ### 10.2 Dashboard Endpoints (`DashboardController`)
 
 - `GET /dashboard` — Server-rendered HTML overview (Thymeleaf + HTMX) querying SQLite `kpi_logs` and `kpi_feedback_events` to show weekly cost in **EUR (`€`)**, token usage, runs by use case/status, and KPI summary cards.
+- The overview counts MRs reviewed, issues triaged and other completed work, and lists recently handled items. `GET /dashboard/item?projectId=...&type=mr|issue|pipeline&iid=...` shows one item's cost, runs and steps with a GitLab link. `GET /dashboard/tasks?project=...&issue=...&mr=...` searches all tasks.
 - `GET /api/metrics/summary?projectId=...&weeks=4` — JSON API for external reporting (all monetary figures in EUR).
 - Micrometer gauges/counters exported via `/actuator/prometheus` and OTLP for Colruyt's Grafana/Kibana.
 - OpenTelemetry exports a `willow.task` span for each atomic run and child spans for every model, SCM, tracker, and security-scanner port call. Spans record operation, use case, token/cost/duration totals, and an explicit `willow.budget.reason` plus error status when a run exceeds a budget. Configure `OTLP_TRACING_ENDPOINT` for the OTLP gRPC collector (default `http://localhost:4317`); prompts, responses, credentials, and tool arguments are never span attributes.

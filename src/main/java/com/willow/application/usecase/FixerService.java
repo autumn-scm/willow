@@ -18,6 +18,7 @@ import com.willow.domain.model.DiscussionThread;
 import com.willow.domain.model.FileChange;
 import com.willow.domain.model.IssueDetails;
 import com.willow.domain.model.MergeRequestDetails;
+import com.willow.domain.model.RunBudgetContext;
 import com.willow.domain.model.RunStatus;
 import com.willow.domain.model.UseCaseType;
 import com.willow.domain.port.out.ModelResponse;
@@ -214,6 +215,9 @@ public class FixerService {
         MergeRequestDetails createdMr = scmPort.createMergeRequest(task.projectId(), branchName,
                 context.defaultBranch(), patch.mrSummary(), mrDescription,
                 List.of(botIdentity.label("automated")));
+        if (createdMr != null) {
+            recordProposal(createdMr.iid());
+        }
         scmPort.updateIssueLabels(task.projectId(), issue.iid(),
                 List.of(botIdentity.label("in-review")), List.of(readyLabel));
         LOGGER.info("Issue fix completed: projectId={}, issue=#{}, branch={}, mr=!{}, filesChanged={}",
@@ -322,6 +326,7 @@ public class FixerService {
                         "Proposed fix for a review discussion on !" + mr.iid() + ".\n\n" + explanation,
                         List.of(botIdentity.label("automated")))
                 : existingProposal;
+        recordProposal(proposal.iid());
         String proposalReference = "!" + proposal.iid();
         if (proposal.webUrl() != null && !proposal.webUrl().isBlank()) {
             proposalReference += " (" + proposal.webUrl() + ")";
@@ -333,6 +338,12 @@ public class FixerService {
                 task.projectId(), mr.iid(), request.filePath(), fixBranch,
                 proposal == null ? "?" : proposal.iid(), existingProposal != null);
         return RunStatus.COMPLETED;
+    }
+
+    private static void recordProposal(String mergeRequestIid) {
+        if (RunBudgetContext.CURRENT.isBound()) {
+            RunBudgetContext.CURRENT.get().proposeMergeRequest(mergeRequestIid);
+        }
     }
 
     private String commentFixBranchName(String mrIid, String discussionId) {
@@ -350,6 +361,9 @@ public class FixerService {
                 || pipelineId == null || !pipelineId.matches("[0-9]+")
                 || attemptNumber < 1) {
             throw new IllegalArgumentException("Project, merge request, pipeline, and attempt identifiers are invalid");
+        }
+        if (RunBudgetContext.CURRENT.isBound()) {
+            RunBudgetContext.CURRENT.get().markFixAttempt();
         }
         try {
             return doFixPipelineFailure(projectId, mergeRequestIid, pipelineId, attemptNumber, failureTrace);
@@ -411,11 +425,13 @@ public class FixerService {
             if (proposal.iid() == null || proposal.iid().isBlank()) {
                 throw new IllegalStateException("GitLab returned a pipeline-fix MR without an IID");
             }
+            recordProposal(proposal.iid());
             pipelineFixAttemptPort.initializeAttempts(projectId, proposal.iid(), attemptNumber);
             LOGGER.info("Pipeline auto-fix proposed: projectId={}, sourceMr=!{}, proposalMr=!{}, "
                             + "branch={}, attempt={}",
                     projectId, mergeRequestIid, proposal.iid(), changesBranch, attemptNumber);
         } else {
+            recordProposal(mr.iid());
             LOGGER.info("Pipeline auto-fix committed to proposal branch: projectId={}, mr=!{}, "
                             + "branch={}, attempt={}, filesChanged={}",
                     projectId, mergeRequestIid, changesBranch, attemptNumber, patch.changes().size());

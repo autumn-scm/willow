@@ -274,7 +274,9 @@ comment fixes. Both files are cached in memory for five minutes. See
 | Endpoint | Purpose |
 | --- | --- |
 | `POST /api/webhooks/gitlab` | Authenticated GitLab webhook intake. Returns `202` for accepted work, `200` for ignored work, `400` for invalid payloads, and `401` for failed authentication. |
-| `GET /dashboard` | HTML dashboard of run/KPI metrics; supports optional `projectId` and `weeks` query parameters. |
+| `GET /dashboard` | Overview of what the service did (MRs reviewed, issues triaged, fixes), recently handled items, and KPIs; supports optional `projectId` and `weeks` query parameters. |
+| `GET /dashboard/item` | One MR, issue or pipeline (`projectId`, `type=mr\|issue\|pipeline`, `iid`): cost, every run and its steps, and a link to GitLab. |
+| `GET /dashboard/tasks` | All tasks, searchable by `project` (ID or part of the path), `issue` and `mr` number. |
 | `GET /api/metrics/summary` | JSON metrics summary; supports optional `projectId` and `weeks` (default `4`). |
 | `GET /actuator/health` | Health endpoint used by the Docker health check. |
 | `GET /actuator/prometheus` | Prometheus metrics endpoint. |
@@ -286,8 +288,9 @@ proxy if they should not be public.
 ## Data, privacy, and cost controls
 
 - SQLite uses WAL mode and stores webhook deduplication records, pipeline-fix
-  attempt counts, run metrics, and feedback/KPI events. It does not store raw
-  webhook payloads or model prompts/responses.
+  attempt counts, run metrics, per-run step records (operation, status,
+  duration, tokens and cost of each model or GitLab call), and feedback/KPI
+  events. It does not store raw webhook payloads or model prompts/responses.
 - Local runs use `./data/willow.db`; the container uses `/data/willow.db` on the
   `willow-data` volume. Back up this volume/file to preserve metrics.
 - Each model call goes through the prompt pipeline: external GitLab text is

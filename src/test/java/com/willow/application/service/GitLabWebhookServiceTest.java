@@ -1,5 +1,6 @@
 package com.willow.application.service;
 
+import com.willow.application.port.out.KpiFeedbackPort;
 import com.willow.application.port.out.WebhookTaskDispatchPort;
 import com.willow.domain.model.RunStatus;
 import com.willow.domain.model.UseCaseType;
@@ -138,6 +139,30 @@ class GitLabWebhookServiceTest {
         verify(deduplicationPort, org.mockito.Mockito.never())
                 .claim(any(), any(), any(), any());
         verify(dispatchPort, org.mockito.Mockito.never()).dispatch(any(), any());
+    }
+
+    @Test
+    void countsOnlyOtherPeoplesPushesToWillowBranchesAsRewrites() {
+        KpiFeedbackPort feedback = mock(KpiFeedbackPort.class);
+        GitLabWebhookService service = new GitLabWebhookService(
+                deduplicationPort, dispatchPort, List.of(), new BotIdentity("Willow"), "willow-bot", feedback);
+
+        service.ingest(pushEvent("developer", "willow/issue-1", "Tweak the fix"));
+        service.ingest(pushEvent("willow-bot", "willow/issue-2", "Fix parser"));
+        service.ingest(pushEvent("developer", "feature/own-work", "Add feature"));
+        service.ingest(pushEvent("developer", "willow/issue-3",
+                "Merge branch 'willow/comment-fix-3' into 'willow/issue-3'"));
+
+        verify(feedback).record("project", "7", "MR_HUMAN_EDITED", 1.0, null);
+        org.mockito.Mockito.verifyNoMoreInteractions(feedback);
+    }
+
+    private static GitLabWebhookEvent pushEvent(String username, String sourceBranch, String commitMessage) {
+        return new GitLabWebhookEvent(
+                "Merge Request Hook", "delivery", "{}", "project", username,
+                "update", null, List.of(), List.of(), false, false,
+                "7", "head", "previous", null, null, null, null,
+                null, null, null, null, null, null, sourceBranch, commitMessage);
     }
 
     private static GitLabWebhookEvent noteEvent(String note) {

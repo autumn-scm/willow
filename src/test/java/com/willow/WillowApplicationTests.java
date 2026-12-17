@@ -196,6 +196,44 @@ class WillowApplicationTests {
     }
 
     @Test
+    void fixRateAndCostPerMergedFixCountOnlyWillowsFixMergeRequests() {
+        String projectId = "fix-rate-" + UUID.randomUUID();
+        assertThat(dashboardMetricsService.summary(projectId, 4).kpis().fixRatePercent()).isNull();
+        assertThat(dashboardMetricsService.summary(projectId, 4).kpis().costPerMergedFixEur()).isNull();
+
+        insertFixRun(projectId, "ISSUE_FIX", "20", 0.10);   // merged unchanged
+        insertFixRun(projectId, "COMMENT_FIX", "20", 0.05); // follow-up on the same MR
+        insertFixRun(projectId, "ISSUE_FIX", "21", 0.20);   // merged after a human push
+        insertFixRun(projectId, "PIPELINE_FIX", "22", 0.30); // still open
+        insertFixRun(projectId, "COMMENT_FIX", null, 0.15); // failed, no MR
+        for (String[] event : new String[][] {
+                {"20", "MR_MERGED"}, {"20", "MR_MERGED"}, {"21", "MR_HUMAN_EDITED"}, {"21", "MR_MERGED"},
+                {"99", "MR_MERGED"}}) { // 99 was written by a person
+            jdbcClient.sql("INSERT INTO kpi_feedback_events (id, project_id, target_iid, metric_type) "
+                            + "VALUES (?, ?, ?, ?)")
+                    .params(UUID.randomUUID().toString(), projectId, event[0], event[1])
+                    .update();
+        }
+
+        DashboardMetricsService.Kpis kpis = dashboardMetricsService.summary(projectId, 4).kpis();
+
+        assertThat(kpis.fixMergeRequestsOpened()).isEqualTo(3);
+        assertThat(kpis.fixMergeRequestsMerged()).isEqualTo(1);
+        assertThat(kpis.fixRatePercent()).isEqualTo(33.3333);
+        assertThat(kpis.costPerMergedFixEur()).isEqualTo(0.8);
+    }
+
+    private void insertFixRun(String projectId, String useCase, String proposedIid, double cost) {
+        jdbcClient.sql("""
+                        INSERT INTO kpi_logs (id, project_id, use_case, target_type, target_iid, status,
+                                              cost_eur, proposed_merge_request_iid, fix_attempt)
+                        VALUES (?, ?, ?, 'ISSUE', '1', 'COMPLETED', ?, ?, 1)
+                        """)
+                .params(UUID.randomUUID().toString(), projectId, useCase, cost, proposedIid)
+                .update();
+    }
+
+    @Test
     void dashboardRendersTrendAndProjectAndMergeRequestBreakdowns() throws Exception {
         MockMvc mockMvc = MockMvcBuilders.webAppContextSetup(webApplicationContext).build();
         mockMvc.perform(get("/dashboard").param("weeks", "4"))

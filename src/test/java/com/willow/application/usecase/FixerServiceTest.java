@@ -14,6 +14,7 @@ import com.willow.domain.model.DiscussionThread;
 import com.willow.domain.model.FileChange;
 import com.willow.domain.model.IssueDetails;
 import com.willow.domain.model.MergeRequestDetails;
+import com.willow.domain.model.RunBudgetContext;
 import com.willow.domain.model.RunStatus;
 import com.willow.domain.model.UseCaseType;
 import com.willow.domain.port.out.ModelResponse;
@@ -67,7 +68,16 @@ class FixerServiceTest {
                  "commitMessage":"Fix parser","mrSummary":"Reject invalid parser input"}
                 """, "test", "fixer", 10, 20, 0, 1));
 
-        assertThat(service.fixIssue(issueTask())).isEqualTo(RunStatus.COMPLETED);
+        when(scmPort.createMergeRequest(any(), any(), any(), any(), any(), any()))
+                .thenReturn(new MergeRequestDetails("mr", "12", "project", "Fix", "", "willow/issue-42", "main",
+                        "head", "base", false, "willow", List.of(), "opened", "url"));
+        RunBudgetContext run = new RunBudgetContext(1000, 1.0);
+
+        RunStatus status = ScopedValue.where(RunBudgetContext.CURRENT, run).call(() -> service.fixIssue(issueTask()));
+
+        assertThat(status).isEqualTo(RunStatus.COMPLETED);
+        assertThat(run.proposedMergeRequestIid()).isEqualTo("12");
+        assertThat(run.fixAttempt()).isTrue();
 
         verify(scmPort).createBranch("project", "willow/issue-42-20261206150000", "main");
         verify(scmPort).commitChanges("project", "willow/issue-42-20261206150000",

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Willow tasks</title>
+    <link rel="stylesheet" th:href="@{/dashboard.css}" />
+    <script th:src="@{/theme.js}"></script>
+  </head>
+  <body>
+    <main>
+      <nav>
+        <a th:href="@{/dashboard}">Overview</a>
+        <a th:href="@{/dashboard/tasks}">All tasks</a>
+        <button type="button" class="theme-toggle" data-theme-toggle aria-pressed="false"></button>
+      </nav>
+      <h1>All tasks</h1>
+      <form method="get" th:action="@{/dashboard/tasks}">
+        <div class="filter">
+          <label for="project">Project (ID or path)</label>
+          <input id="project" name="project" th:value="${result.project}" placeholder="All projects" />
+        </div>
+        <div class="filter">
+          <label for="issue">Issue number</label>
+          <input id="issue" name="issue" th:value="${result.issue}" placeholder="e.g. 12" />
+        </div>
+        <div class="filter">
+          <label for="mr">Merge request number</label>
+          <input id="mr" name="mr" th:value="${result.mr}" placeholder="e.g. 5" />
+        </div>
+        <button type="submit">Search</button>
+        <a th:href="@{/dashboard/tasks}">Clear</a>
+      </form>
+
+      <p th:text="${result.total + ' task(s), €' + #numbers.formatDecimal(result.totalCostEur, 1, 4) + ' total'}"></p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Finished (UTC)</th>
+              <th>Project</th>
+              <th>Item</th>
+              <th>Task</th>
+              <th>Status</th>
+              <th>Cost (EUR)</th>
+              <th>GitLab</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr th:each="task : ${result.tasks}">
+              <td th:text="${task.createdAt}"></td>
+              <td th:text="${task.project}"></td>
+              <td>
+                <a
+                  th:href="@{/dashboard/item(projectId=${task.projectId}, type=${task.type}, iid=${task.iid})}"
+                  th:text="${task.label}"
+                ></a>
+              </td>
+              <td th:text="${task.useCase}"></td>
+              <td
+                th:text="${task.status}"
+                th:classappend="${task.status == 'FAILED' or task.status == 'BUDGET_EXCEEDED'} ? 'failed'"
+              ></td>
+              <td th:text="${'€' + #numbers.formatDecimal(task.costEur, 1, 4)}"></td>
+              <td>
+                <a
+                  th:if="${task.link}"
+                  th:href="${task.link.url}"
+                  th:text="${task.link.label}"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                ></a>
+              </td>
+            </tr>
+            <tr th:if="${#lists.isEmpty(result.tasks)}">
+              <td colspan="7">No tasks match.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        <a
+          th:if="${result.page > 1}"
+          th:href="@{/dashboard/tasks(project=${result.project}, issue=${result.issue}, mr=${result.mr}, page=${result.page - 1})}"
+          >Previous page</a
+        >
+        <a
+          th:if="${result.hasNext}"
+          th:href="@{/dashboard/tasks(project=${result.project}, issue=${result.issue}, mr=${result.mr}, page=${result.page + 1})}"
+          >Next page</a
+        >
+      </p>
+    </main>
+  </body>
+</html>

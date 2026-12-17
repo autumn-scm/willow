@@ -124,7 +124,7 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
 
         boolean dispatched = false;
         for (RoutedTask routedTask : routedTasks) {
-            WebhookTask task = routedTask.task();
+            WebhookTask task = withProjectLocation(routedTask.task(), event);
             if (routedTask.semanticKey() != null
                     && !result.claimedSemanticKeys().contains(routedTask.semanticKey())) {
                 LOGGER.info("Skipped duplicate semantic task: useCase={}, projectId={}, target={}:{}, semanticKey={}",
@@ -138,6 +138,18 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
             dispatched = true;
         }
         return dispatched ? WebhookIngestionResult.ACCEPTED : WebhookIngestionResult.IGNORED;
+    }
+
+    private static WebhookTask withProjectLocation(WebhookTask task, GitLabWebhookEvent event) {
+        Map<String, String> attributes = new LinkedHashMap<>(task.attributes());
+        if (event.projectPath() != null) {
+            attributes.put("projectPath", event.projectPath());
+        }
+        if (event.projectWebUrl() != null) {
+            attributes.put("projectWebUrl", event.projectWebUrl());
+        }
+        return task(task.useCase(), task.projectId(), task.targetType(), task.targetIid(), task.lockKey(),
+                attributes);
     }
 
     private RunStatus handle(WebhookTask task) {
@@ -170,6 +182,28 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
             kpiFeedbackPort.record(event.projectId(), event.mergeRequestIid(),
                     "MR_MERGED", 1.0, null);
         }
+        if ("Merge Request Hook".equalsIgnoreCase(event.eventType())
+                && event.mergeRequestIid() != null
+                && isHumanPushToBotBranch(event)) {
+            kpiFeedbackPort.record(event.projectId(), event.mergeRequestIid(),
+                    "MR_HUMAN_EDITED", 1.0, null);
+        }
+    }
+
+    /**
+     * A push by someone else to one of Willow's branches. Without a configured bot username Willow's
+     * own pushes cannot be told apart, so nothing is counted. Merging another Willow branch in is not
+     * a rewrite.
+     */
+    private boolean isHumanPushToBotBranch(GitLabWebhookEvent event) {
+        String prefix = botIdentity.slug() + "/";
+        return !botUsername.isBlank()
+                && "update".equalsIgnoreCase(event.action())
+                && event.oldRevision() != null
+                && event.sourceBranch() != null
+                && event.sourceBranch().startsWith(prefix)
+                && (event.lastCommitMessage() == null
+                || !event.lastCommitMessage().startsWith("Merge branch '" + prefix));
     }
 
     private List<RoutedTask> route(GitLabWebhookEvent event) {

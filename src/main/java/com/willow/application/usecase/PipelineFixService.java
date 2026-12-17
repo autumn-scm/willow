@@ -12,6 +12,7 @@ import com.willow.application.service.RulesLoaderService;
 import com.willow.application.service.UseCaseFailureNotifier;
 import com.willow.application.service.WebhookTask;
 import com.willow.application.service.WebhookTaskHandler;
+import com.willow.domain.model.RunBudgetContext;
 import com.willow.domain.model.MergeRequestDetails;
 import com.willow.domain.model.RunStatus;
 import com.willow.domain.model.UseCaseType;
@@ -153,6 +154,9 @@ public class PipelineFixService implements WebhookTaskHandler {
                                 + "pipeline={}, branch={}",
                         task.projectId(), pipelineId, sourceBranch);
                 return RunStatus.SKIPPED;
+            }
+            if (RunBudgetContext.CURRENT.isBound()) {
+                RunBudgetContext.CURRENT.get().resolveMergeRequest(mrIid);
             }
         }
 

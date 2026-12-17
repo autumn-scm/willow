@@ -54,10 +54,12 @@ public class DashboardMetricsService {
     public record CountRow(String name, long count) {}
 
     public record Kpis(
-            double costPerMergedFixEur,
+            Double costPerMergedFixEur,   // null until a fix has been merged
             double triageAccuracyPercent,
             double reviewUsefulnessPercent,
-            double fixRatePercent,
+            Double fixRatePercent,        // null until Willow has opened a fix merge request
+            long fixMergeRequestsOpened,
+            long fixMergeRequestsMerged,  // merged without anyone else pushing to them
             long guardrailRedactions,
             long gitleaksLeakedSecrets) {}
 
@@ -170,28 +172,13 @@ public class DashboardMetricsService {
                 .filter(row -> "COMMENT_DISMISSED".equals(row.metricType)).mapToLong(row -> (long) row.metricValue).sum();
         double reviewUsefulness = resolved + dismissed == 0 ? 0.0 : roundPercent((double) resolved * 100 / (resolved + dismissed));
 
-        Set<String> botMergeRequests = new LinkedHashSet<>();
-        double fixCost = 0.0;
-        for (RunRow run : runs) {
-            if (("ISSUE_FIX".equals(run.useCase()) || "COMMENT_FIX".equals(run.useCase()))
-                    && "MERGE_REQUEST".equals(run.targetType) && run.targetIid != null) {
-                botMergeRequests.add(run.projectId + ":" + run.targetIid);
-            }
-            if ("ISSUE_FIX".equals(run.useCase()) || "COMMENT_FIX".equals(run.useCase())) {
-                fixCost += run.costEur;
-            }
-        }
-        long merged = feedback.stream()
-                .filter(row -> "MR_MERGED".equals(row.metricType)).count();
-        double fixRate = botMergeRequests.isEmpty() ? 0.0
-                : roundPercent(Math.min(100.0, (double) merged * 100 / botMergeRequests.size()));
+        FixOutcomes fixes = fixOutcomes(normalizedProjectId, startDate);
         long guardrailRedactions = feedback.stream()
                 .filter(row -> "GUARDRAIL_REDACTION".equals(row.metricType))
                 .mapToLong(row -> (long) row.metricValue).sum();
         long gitleaksLeaked = feedback.stream()
                 .filter(row -> "GITLEAKS_LEAK".equals(row.metricType))
                 .mapToLong(row -> (long) row.metricValue).sum();
-        double costPerMergedFix = merged == 0 ? 0.0 : round(fixCost / merged);
 
         return new Summary(
                 "EUR",
@@ -221,8 +208,56 @@ public class DashboardMetricsService {
                         .toList(),
                 useCaseCounts.entrySet().stream().map(entry -> new CountRow(entry.getKey(), entry.getValue())).toList(),
                 statusCounts.entrySet().stream().map(entry -> new CountRow(entry.getKey(), entry.getValue())).toList(),
-                new Kpis(costPerMergedFix, triageAccuracy, reviewUsefulness, fixRate,
-                        guardrailRedactions, gitleaksLeaked));
+                new Kpis(fixes.costPerMergedFixEur(), triageAccuracy, reviewUsefulness, fixes.fixRatePercent(),
+                        fixes.opened(), fixes.merged(), guardrailRedactions, gitleaksLeaked));
+    }
+
+    private record FixOutcomes(long opened, long merged, double costEur) {
+        Double fixRatePercent() {
+            return opened == 0 ? null : round(merged * 100.0 / opened);
+        }
+
+        Double costPerMergedFixEur() {
+            return merged == 0 ? null : round(costEur / merged);
+        }
+    }
+
+    /**
+     * The cohort is the merge requests Willow opened in the period; a later merge still counts. Cost
+     * is everything spent on those merge requests plus the period's fix runs that produced none.
+     */
+    private FixOutcomes fixOutcomes(String projectId, String startDate) {
+        String projectFilter = projectId == null ? "" : " AND project_id = :projectId";
+        JdbcClient.StatementSpec spec = jdbcClient.sql("""
+                        WITH fix_mrs AS (
+                            SELECT project_id, proposed_merge_request_iid AS iid, SUM(cost_eur) AS cost_eur
+                            FROM kpi_logs
+                            WHERE proposed_merge_request_iid IS NOT NULL %1$s
+                            GROUP BY project_id, proposed_merge_request_iid
+                            HAVING MIN(created_at) >= :startDate
+                        )
+                        SELECT COUNT(*) AS opened,
+                               COALESCE(SUM(
+                                   EXISTS (SELECT 1 FROM kpi_feedback_events f
+                                           WHERE f.project_id = m.project_id AND f.target_iid = m.iid
+                                             AND f.metric_type = 'MR_MERGED')
+                                   AND NOT EXISTS (SELECT 1 FROM kpi_feedback_events f
+                                           WHERE f.project_id = m.project_id AND f.target_iid = m.iid
+                                             AND f.metric_type = 'MR_HUMAN_EDITED')), 0) AS merged,
+                               COALESCE(SUM(m.cost_eur), 0)
+                               + (SELECT COALESCE(SUM(cost_eur), 0) FROM kpi_logs
+                                  WHERE proposed_merge_request_iid IS NULL
+                                    AND (fix_attempt = 1 OR use_case IN ('ISSUE_FIX', 'COMMENT_FIX'))
+                                    AND created_at >= :startDate %1$s) AS cost_eur
+                        FROM fix_mrs m
+                        """.formatted(projectFilter))
+                .param("startDate", startDate);
+        if (projectId != null) {
+            spec = spec.param("projectId", projectId);
+        }
+        return spec.query((rs, row) -> new FixOutcomes(
+                        rs.getLong("opened"), rs.getLong("merged"), rs.getDouble("cost_eur")))
+                .single();
     }
 
     private static RunRow runRow(ResultSet rs, int rowNum) throws SQLException {
