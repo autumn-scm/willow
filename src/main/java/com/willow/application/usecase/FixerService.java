@@ -7,6 +7,7 @@ import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
 import com.willow.application.service.GuardrailsService;
 import com.willow.application.service.BotIdentity;
+import com.willow.application.service.PromptInjectionGuard;
 import com.willow.application.service.PromptInput;
 import com.willow.application.service.PromptPipeline;
 import com.willow.application.service.RulesLoaderService;
@@ -78,6 +79,7 @@ public class FixerService {
     private final Clock clock;
     private final BotIdentity botIdentity;
     private final UseCaseFailureNotifier failureNotifier;
+    private final PromptInjectionGuard injectionGuard;
     private final int maxContextFiles;
     private final ConventionChecker conventionChecker = new ConventionChecker();
 
@@ -90,9 +92,10 @@ public class FixerService {
                         ObjectMapper objectMapper,
                         BotIdentity botIdentity,
                         UseCaseFailureNotifier failureNotifier,
+                        PromptInjectionGuard injectionGuard,
                         @Value("${willow.fixer.max-context-files:8}") int maxContextFiles) {
         this(scmPort, rulesLoader, promptPipeline, guardrails, pipelineFixAttemptPort, objectMapper,
-                botIdentity, failureNotifier, maxContextFiles, Clock.systemUTC());
+                botIdentity, failureNotifier, injectionGuard, maxContextFiles, Clock.systemUTC());
     }
 
     public FixerService(ScmPort scmPort,
@@ -105,7 +108,7 @@ public class FixerService {
                         int maxContextFiles) {
         this(scmPort, rulesLoader, promptPipeline, guardrails, pipelineFixAttemptPort, objectMapper,
                 botIdentity, new UseCaseFailureNotifier(scmPort, guardrails, botIdentity),
-                maxContextFiles, Clock.systemUTC());
+                new PromptInjectionGuard((p, t, c) -> {}), maxContextFiles, Clock.systemUTC());
     }
 
     FixerService(ScmPort scmPort,
@@ -119,7 +122,7 @@ public class FixerService {
                  Clock clock) {
         this(scmPort, rulesLoader, promptPipeline, guardrails, pipelineFixAttemptPort, objectMapper,
                 botIdentity, new UseCaseFailureNotifier(scmPort, guardrails, botIdentity),
-                maxContextFiles, clock);
+                new PromptInjectionGuard((p, t, c) -> {}), maxContextFiles, clock);
     }
 
     FixerService(ScmPort scmPort,
@@ -130,6 +133,7 @@ public class FixerService {
                  ObjectMapper objectMapper,
                  BotIdentity botIdentity,
                  UseCaseFailureNotifier failureNotifier,
+                 PromptInjectionGuard injectionGuard,
                  int maxContextFiles,
                  Clock clock) {
         this.scmPort = Objects.requireNonNull(scmPort, "scmPort must not be null");
@@ -141,6 +145,7 @@ public class FixerService {
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
         this.botIdentity = Objects.requireNonNull(botIdentity, "botIdentity must not be null");
         this.failureNotifier = Objects.requireNonNull(failureNotifier, "failureNotifier must not be null");
+        this.injectionGuard = Objects.requireNonNull(injectionGuard, "injectionGuard must not be null");
         if (maxContextFiles < 0) {
             throw new IllegalArgumentException("maxContextFiles cannot be negative");
         }
@@ -182,13 +187,15 @@ public class FixerService {
             return RunStatus.SKIPPED;
         }
 
-        String issueText = valueOrEmpty(issue.title()) + "\n" + valueOrEmpty(issue.description());
-        String acceptanceCriteria = acceptanceCriteria(issue.description(),
+        String title = injectionGuard.neutralize(issue.title(), task.projectId());
+        String description = injectionGuard.neutralize(issue.description(), task.projectId());
+        String issueText = title + "\n" + description;
+        String acceptanceCriteria = acceptanceCriteria(description,
                 rules.triage().acceptanceCriteriaHeading());
         String repositoryFiles = loadRelevantFiles(
                 task.projectId(), context.defaultBranch(), issueText + "\n" + acceptanceCriteria);
-        String forgeContent = "Issue #" + issue.iid() + ": " + valueOrEmpty(issue.title())
-                + "\nDescription:\n" + valueOrEmpty(issue.description())
+        String forgeContent = "Issue #" + issue.iid() + ": " + title
+                + "\nDescription:\n" + description
                 + "\nAcceptance criteria:\n" + acceptanceCriteria
                 + "\nRelevant repository files:\n" + repositoryFiles;
 
@@ -203,9 +210,9 @@ public class FixerService {
                 + BRANCH_TIMESTAMP.format(clock.instant()));
         scmPort.createBranch(task.projectId(), branchName, context.defaultBranch());
         scmPort.commitChanges(task.projectId(), branchName, patch.commitMessage(), patch.changes());
-        String description = "Closes #" + issue.iid() + "\n\n" + patch.mrSummary();
+        String mrDescription = "Closes #" + issue.iid() + "\n\n" + patch.mrSummary();
         MergeRequestDetails createdMr = scmPort.createMergeRequest(task.projectId(), branchName,
-                context.defaultBranch(), patch.mrSummary(), description,
+                context.defaultBranch(), patch.mrSummary(), mrDescription,
                 List.of(botIdentity.label("automated")));
         scmPort.updateIssueLabels(task.projectId(), issue.iid(),
                 List.of(botIdentity.label("in-review")), List.of(readyLabel));
@@ -281,10 +288,11 @@ public class FixerService {
         }
 
         StringBuilder history = new StringBuilder("Merge request: ")
-                .append(valueOrEmpty(mr.title())).append('\n');
+                .append(injectionGuard.neutralize(mr.title(), task.projectId())).append('\n');
         for (DiscussionThread entry : discussion) {
             history.append(entry.authorUsername() == null ? "unknown" : entry.authorUsername())
-                    .append(": ").append(valueOrEmpty(entry.body())).append('\n');
+                    .append(": ").append(injectionGuard.neutralize(entry.body(), task.projectId()))
+                    .append('\n');
         }
         history.append("\nCurrent file: ").append(request.filePath()).append('\n')
                 .append(currentFile.orElseThrow());

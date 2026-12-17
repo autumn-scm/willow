@@ -293,6 +293,10 @@ proxy if they should not be public.
 - Each model call goes through the prompt pipeline: external GitLab text is
   isolated as untrusted content, repository guidance is bounded, and matching
   secrets/PII are redacted before calling the provider.
+- Hidden characters, hidden markup, and likely prompt injection are removed
+  from issue, merge request, and comment text before it is used, and counted
+  as `PROMPT_INJECTION_*` guardrail events. This is pattern-based and does not
+  replace human review of generated changes.
 - Security scans operate on temporary directories under `WILLOW_TEMP_DIR`;
   scan workspaces are removed after the run. Secret findings are not sent to
   the model as secret values.

@@ -6,6 +6,7 @@ import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
 import com.willow.application.service.BotIdentity;
 import com.willow.application.service.GuardrailsService;
+import com.willow.application.service.PromptInjectionGuard;
 import com.willow.application.service.PromptInput;
 import com.willow.application.service.PromptPipeline;
 import com.willow.application.service.RulesLoaderService;
@@ -52,6 +53,7 @@ public class ReviewService implements WebhookTaskHandler {
     private final ObjectMapper objectMapper;
     private final BotIdentity botIdentity;
     private final UseCaseFailureNotifier failureNotifier;
+    private final PromptInjectionGuard injectionGuard;
 
     public ReviewService(ScmPort scmPort,
                          TrackerPort trackerPort,
@@ -61,7 +63,8 @@ public class ReviewService implements WebhookTaskHandler {
                          BotIdentity botIdentity) {
         this(scmPort, trackerPort, rulesLoader, promptPipeline, new RiskScorer(),
                 new ConventionChecker(), objectMapper, botIdentity,
-                new UseCaseFailureNotifier(scmPort, new GuardrailsService((p, t, c) -> {}), botIdentity));
+                new UseCaseFailureNotifier(scmPort, new GuardrailsService((p, t, c) -> {}), botIdentity),
+                new PromptInjectionGuard((p, t, c) -> {}));
     }
 
     @Autowired
@@ -71,9 +74,10 @@ public class ReviewService implements WebhookTaskHandler {
                          PromptPipeline promptPipeline,
                          ObjectMapper objectMapper,
                          BotIdentity botIdentity,
-                         UseCaseFailureNotifier failureNotifier) {
+                         UseCaseFailureNotifier failureNotifier,
+                         PromptInjectionGuard injectionGuard) {
         this(scmPort, trackerPort, rulesLoader, promptPipeline, new RiskScorer(),
-                new ConventionChecker(), objectMapper, botIdentity, failureNotifier);
+                new ConventionChecker(), objectMapper, botIdentity, failureNotifier, injectionGuard);
     }
 
     public ReviewService(ScmPort scmPort,
@@ -86,7 +90,8 @@ public class ReviewService implements WebhookTaskHandler {
                          BotIdentity botIdentity) {
         this(scmPort, trackerPort, rulesLoader, promptPipeline, riskScorer,
                 conventionChecker, objectMapper, botIdentity,
-                new UseCaseFailureNotifier(scmPort, new GuardrailsService((p, t, c) -> {}), botIdentity));
+                new UseCaseFailureNotifier(scmPort, new GuardrailsService((p, t, c) -> {}), botIdentity),
+                new PromptInjectionGuard((p, t, c) -> {}));
     }
 
     public ReviewService(ScmPort scmPort,
@@ -97,7 +102,8 @@ public class ReviewService implements WebhookTaskHandler {
                          ConventionChecker conventionChecker,
                          ObjectMapper objectMapper,
                          BotIdentity botIdentity,
-                         UseCaseFailureNotifier failureNotifier) {
+                         UseCaseFailureNotifier failureNotifier,
+                         PromptInjectionGuard injectionGuard) {
         this.scmPort = Objects.requireNonNull(scmPort, "scmPort must not be null");
         this.trackerPort = Objects.requireNonNull(trackerPort, "trackerPort must not be null");
         this.rulesLoader = Objects.requireNonNull(rulesLoader, "rulesLoader must not be null");
@@ -107,6 +113,7 @@ public class ReviewService implements WebhookTaskHandler {
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
         this.botIdentity = Objects.requireNonNull(botIdentity, "botIdentity must not be null");
         this.failureNotifier = Objects.requireNonNull(failureNotifier, "failureNotifier must not be null");
+        this.injectionGuard = Objects.requireNonNull(injectionGuard, "injectionGuard must not be null");
     }
 
     @Override
@@ -167,8 +174,10 @@ public class ReviewService implements WebhookTaskHandler {
         LOGGER.info("MR review started: projectId={}, mr=!{}, diffFiles={}, risk={}",
                 task.projectId(), task.targetIid(), diffs.size(), risk);
 
-        String acceptanceCriteria = syncTrackerAndGetAcceptance(task, mr);
-        boolean summaryUpdated = addOrRefreshSummary(task, mr, diffs, rules, context, acceptanceCriteria);
+        String acceptanceCriteria = injectionGuard.neutralize(
+                syncTrackerAndGetAcceptance(task, mr), task.projectId());
+        String title = injectionGuard.neutralize(mr.title(), task.projectId());
+        boolean summaryUpdated = addOrRefreshSummary(task, mr, title, diffs, context, acceptanceCriteria);
 
         List<ConventionChecker.ForbiddenImport> forbiddenImports = rules.conventions().forbiddenImports()
                 .stream()
@@ -193,7 +202,7 @@ public class ReviewService implements WebhookTaskHandler {
                     UseCaseType.MR_REVIEW,
                     reviewInstructions(rules.review().maxInlineComments()),
                     "merge_request_diff",
-                    buildReviewContent(mr, diffs, acceptanceCriteria),
+                    buildReviewContent(title, diffs, acceptanceCriteria),
                     task.projectId(),
                     context.agentsMd(),
                     true,
@@ -243,8 +252,8 @@ public class ReviewService implements WebhookTaskHandler {
 
     private boolean addOrRefreshSummary(WebhookTask task,
                                         MergeRequestDetails mr,
+                                        String title,
                                         List<DiffFile> diffs,
-                                        RepositoryRules rules,
                                         RepositoryContext context,
                                         String acceptanceCriteria) {
         String description = valueOrEmpty(mr.description());
@@ -257,7 +266,8 @@ public class ReviewService implements WebhookTaskHandler {
                 "Generate a concise merge request summary with exactly these sections: What, Why, Risks, "
                         + "Test Evidence. Do not invent test evidence.",
                 "merge_request_summary",
-                buildSummaryContent(mr, diffs, acceptanceCriteria),
+                buildSummaryContent(title, injectionGuard.neutralize(description, task.projectId()),
+                        diffs, acceptanceCriteria),
                 task.projectId(),
                 context.agentsMd(),
                 false,
@@ -359,12 +369,13 @@ public class ReviewService implements WebhookTaskHandler {
         });
     }
 
-    private static String buildSummaryContent(MergeRequestDetails mr,
+    private static String buildSummaryContent(String title,
+                                               String description,
                                                List<DiffFile> diffs,
                                                String acceptanceCriteria) {
         StringBuilder content = new StringBuilder();
-        content.append("Title: ").append(valueOrEmpty(mr.title())).append('\n');
-        content.append("Description: ").append(valueOrEmpty(mr.description())).append('\n');
+        content.append("Title: ").append(title).append('\n');
+        content.append("Description: ").append(description).append('\n');
         content.append("Acceptance criteria:\n").append(valueOrEmpty(acceptanceCriteria)).append('\n');
         content.append("Changed files:\n");
         for (DiffFile diff : diffs) {
@@ -373,11 +384,11 @@ public class ReviewService implements WebhookTaskHandler {
         return content.toString();
     }
 
-    private static String buildReviewContent(MergeRequestDetails mr,
+    private static String buildReviewContent(String title,
                                               List<DiffFile> diffs,
                                               String acceptanceCriteria) {
         StringBuilder content = new StringBuilder();
-        content.append("Merge request: ").append(valueOrEmpty(mr.title())).append('\n');
+        content.append("Merge request: ").append(title).append('\n');
         content.append("Acceptance criteria:\n").append(valueOrEmpty(acceptanceCriteria)).append('\n');
         for (DiffFile diff : diffs) {
             content.append("\n<diff file=\"").append(escapeAttribute(filePath(diff))).append("\">\n")

@@ -5,6 +5,7 @@ import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
 import com.willow.application.service.BotIdentity;
 import com.willow.application.service.GuardrailsService;
+import com.willow.application.service.PromptInjectionGuard;
 import com.willow.application.service.PromptInput;
 import com.willow.application.service.PromptPipeline;
 import com.willow.application.service.RulesLoaderService;
@@ -50,6 +51,7 @@ public class PipelineFixService implements WebhookTaskHandler {
     private final int maxFixAttempts;
     private final BotIdentity botIdentity;
     private final UseCaseFailureNotifier failureNotifier;
+    private final PromptInjectionGuard injectionGuard;
 
     public PipelineFixService(ScmPort scmPort,
                               RulesLoaderService rulesLoader,
@@ -61,7 +63,7 @@ public class PipelineFixService implements WebhookTaskHandler {
         this(scmPort, rulesLoader, promptPipeline, fixerService, attemptPort,
                 botIdentity, new DeterministicLogParser(),
                 new UseCaseFailureNotifier(scmPort, new GuardrailsService((p, t, c) -> {}), botIdentity),
-                maxFixAttempts);
+                new PromptInjectionGuard((p, t, c) -> {}), maxFixAttempts);
     }
 
     @Autowired
@@ -72,9 +74,10 @@ public class PipelineFixService implements WebhookTaskHandler {
                               PipelineFixAttemptPort attemptPort,
                               BotIdentity botIdentity,
                               UseCaseFailureNotifier failureNotifier,
+                              PromptInjectionGuard injectionGuard,
                               @Value("${willow.budgets.max-pipeline-fix-attempts:2}") int maxFixAttempts) {
         this(scmPort, rulesLoader, promptPipeline, fixerService, attemptPort,
-                botIdentity, new DeterministicLogParser(), failureNotifier, maxFixAttempts);
+                botIdentity, new DeterministicLogParser(), failureNotifier, injectionGuard, maxFixAttempts);
     }
 
     PipelineFixService(ScmPort scmPort,
@@ -88,7 +91,7 @@ public class PipelineFixService implements WebhookTaskHandler {
         this(scmPort, rulesLoader, promptPipeline, fixerService, attemptPort,
                 botIdentity, logParser,
                 new UseCaseFailureNotifier(scmPort, new GuardrailsService((p, t, c) -> {}), botIdentity),
-                maxFixAttempts);
+                new PromptInjectionGuard((p, t, c) -> {}), maxFixAttempts);
     }
 
     PipelineFixService(ScmPort scmPort,
@@ -99,6 +102,7 @@ public class PipelineFixService implements WebhookTaskHandler {
                       BotIdentity botIdentity,
                       DeterministicLogParser logParser,
                       UseCaseFailureNotifier failureNotifier,
+                      PromptInjectionGuard injectionGuard,
                       int maxFixAttempts) {
         this.scmPort = Objects.requireNonNull(scmPort, "scmPort must not be null");
         this.rulesLoader = Objects.requireNonNull(rulesLoader, "rulesLoader must not be null");
@@ -108,6 +112,7 @@ public class PipelineFixService implements WebhookTaskHandler {
         this.botIdentity = Objects.requireNonNull(botIdentity, "botIdentity must not be null");
         this.logParser = Objects.requireNonNull(logParser, "logParser must not be null");
         this.failureNotifier = Objects.requireNonNull(failureNotifier, "failureNotifier must not be null");
+        this.injectionGuard = Objects.requireNonNull(injectionGuard, "injectionGuard must not be null");
         if (maxFixAttempts < 0) {
             throw new IllegalArgumentException("maxFixAttempts cannot be negative");
         }
@@ -176,7 +181,8 @@ public class PipelineFixService implements WebhookTaskHandler {
                     "Summarize the root cause of this GitLab pipeline failure concisely. "
                             + "Use only the deterministic failure excerpts provided; do not infer missing details.",
                     "gitlab_pipeline_failure",
-                    summaryPromptContent(mr.title(), pipelineId, extractedLogs),
+                    summaryPromptContent(injectionGuard.neutralize(mr.title(), task.projectId()),
+                            pipelineId, extractedLogs),
                     task.projectId(),
                     "",
                     false,

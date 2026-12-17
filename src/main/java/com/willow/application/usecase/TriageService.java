@@ -6,6 +6,7 @@ import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
 import com.willow.application.service.BotIdentity;
 import com.willow.application.service.GuardrailsService;
+import com.willow.application.service.PromptInjectionGuard;
 import com.willow.application.service.PromptInput;
 import com.willow.application.service.PromptPipeline;
 import com.willow.application.service.RulesLoaderService;
@@ -45,6 +46,7 @@ public class TriageService implements WebhookTaskHandler {
     private final ObjectMapper objectMapper;
     private final BotIdentity botIdentity;
     private final UseCaseFailureNotifier failureNotifier;
+    private final PromptInjectionGuard injectionGuard;
 
     public TriageService(
             ScmPort scmPort,
@@ -53,7 +55,8 @@ public class TriageService implements WebhookTaskHandler {
             ObjectMapper objectMapper,
             BotIdentity botIdentity) {
         this(scmPort, rulesLoader, promptPipeline, objectMapper, botIdentity,
-                new UseCaseFailureNotifier(scmPort, new GuardrailsService((p, t, c) -> {}), botIdentity));
+                new UseCaseFailureNotifier(scmPort, new GuardrailsService((p, t, c) -> {}), botIdentity),
+                new PromptInjectionGuard((p, t, c) -> {}));
     }
 
     @Autowired
@@ -63,13 +66,15 @@ public class TriageService implements WebhookTaskHandler {
             PromptPipeline promptPipeline,
             ObjectMapper objectMapper,
             BotIdentity botIdentity,
-            UseCaseFailureNotifier failureNotifier) {
+            UseCaseFailureNotifier failureNotifier,
+            PromptInjectionGuard injectionGuard) {
         this.scmPort = Objects.requireNonNull(scmPort, "scmPort must not be null");
         this.rulesLoader = Objects.requireNonNull(rulesLoader, "rulesLoader must not be null");
         this.promptPipeline = Objects.requireNonNull(promptPipeline, "promptPipeline must not be null");
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
         this.botIdentity = Objects.requireNonNull(botIdentity, "botIdentity must not be null");
         this.failureNotifier = Objects.requireNonNull(failureNotifier, "failureNotifier must not be null");
+        this.injectionGuard = Objects.requireNonNull(injectionGuard, "injectionGuard must not be null");
     }
 
     @Override
@@ -104,11 +109,12 @@ public class TriageService implements WebhookTaskHandler {
         }
 
         RepositoryRules.Triage triageRules = rules.triage();
-        String issueText = valueOrEmpty(issue.title()) + "\n" + valueOrEmpty(issue.description());
+        String description = injectionGuard.neutralize(issue.description(), task.projectId());
+        String issueText = injectionGuard.neutralize(issue.title(), task.projectId()) + "\n" + description;
         String normalizedIssueText = issueText.toLowerCase(Locale.ROOT);
         Set<String> deterministicLabels = matchingRuleLabels(triageRules.rules(), normalizedIssueText);
         boolean hasDeterministicTeam = hasLabelWithPrefix(deterministicLabels, TEAM_PREFIX);
-        boolean hasAcceptanceCriteria = containsHeading(issue.description(),
+        boolean hasAcceptanceCriteria = containsHeading(description,
                 triageRules.acceptanceCriteriaHeading());
 
         TriageClassification classification = null;
@@ -268,10 +274,6 @@ public class TriageService implements WebhookTaskHandler {
                 .append(botIdentity.label("ready"))
                 .append("` label to authorize automated fixing.")
                 .toString();
-    }
-
-    private static String valueOrEmpty(String value) {
-        return value == null ? "" : value;
     }
 
     private record TriageClassification(
