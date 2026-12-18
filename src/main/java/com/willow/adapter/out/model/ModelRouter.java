@@ -108,8 +108,8 @@ public class ModelRouter implements ModelPort {
             LOGGER.info("Calling LLM: useCase={}, route={}, provider={}, model={}",
                     request.useCase(), routeName, route.provider(), route.model());
             ProviderModelResponse response = provider.complete(boundedRequest, route);
-            double costEur = (response.inputTokens() / 1000.0 * route.costEurPer1kIn())
-                    + (response.outputTokens() / 1000.0 * route.costEurPer1kOut());
+            double costEur = (response.inputTokens() / 1_000_000.0 * route.costEurPer1mIn())
+                    + (response.outputTokens() / 1_000_000.0 * route.costEurPer1mOut());
             if (!Double.isFinite(costEur)) {
                 throw new IllegalStateException("Model route produced a non-finite EUR cost: " + routeName);
             }

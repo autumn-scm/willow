@@ -260,7 +260,7 @@ for non-secret application settings. Important settings include:
   The checked-in routes (including `fix-planning`, which plans issue fixes) use
   Ollama and `qwen2.5-coder:3b`; change each route's
   provider/model and rates to use a different model. Configure a route's
-  `costEurPer1kIn` and `costEurPer1kOut` values in EUR per 1,000 tokens.
+  `costEurPer1mIn` and `costEurPer1mOut` values in EUR per 1,000,000 tokens.
   For reasoning models on an OpenAI-compatible gateway, set `reasoningEffort`
   (`none`, `minimal`, `low`, `medium` or `high`) on the route: hidden reasoning
   uses the same output limit as the answer, so a high effort can leave no room

@@ -39,7 +39,7 @@ While the broader Autumn SCM concept includes Rust-based workspace isolation (_F
 
 1. **Strict Agnosticism:** Core domain logic must never import GitLab, Jira, or proprietary AI vendor SDKs (no Anthropic SDK, no OpenAI Java SDK). All external integrations sit behind hexagonal ports (`ScmPort`, `TrackerPort`, `ModelPort`).
 2. **Cheapest-First Execution:** Never call an LLM when deterministic Java logic, regex/AST parsing, or `.autumn/rules.yaml` rules can decide. Use small/cheap or local models (Ollama) for classification/summarization, and reserve stronger models only for complex code fixes or high-risk MRs.
-3. **Strict Cost Control (EUR):** Every LLM call must record prompt tokens, completion tokens, latency, and **EUR (`€`)** cost calculated directly from the route's EUR token rates (`costEurPer1kIn`, `costEurPer1kOut`). Hidden reasoning tokens are billed as output: when a gateway counts them only in `total_tokens`, the difference is added to the output tokens. The call log records the finish reason; a JSON answer cut off at the output limit is rejected with that reason instead of being parsed. Each atomic run enforces a hard token and EUR cost ceiling (`maxCostEurPerJob`).
+3. **Strict Cost Control (EUR):** Every LLM call must record prompt tokens, completion tokens, latency, and **EUR (`€`)** cost calculated directly from the route's EUR token rates (`costEurPer1mIn`, `costEurPer1mOut`). Hidden reasoning tokens are billed as output: when a gateway counts them only in `total_tokens`, the difference is added to the output tokens. The call log records the finish reason; a JSON answer cut off at the output limit is rejected with that reason instead of being parsed. Each atomic run enforces a hard token and EUR cost ceiling (`maxCostEurPerJob`).
 4. **Enterprise Security & Privacy:** Secrets (API keys, passwords, tokens) and PII (emails, internal employee IDs, internal IPs) must be redacted _before_ leaving Willow's boundary. All external text (issues, MR descriptions, review comments, CI logs) is untrusted and must be isolated against prompt injection.
 5. **Human-in-the-Loop:** The bot **never** merges an MR automatically and **never** trains custom models.
 
@@ -195,50 +195,50 @@ willow:
                 {
                     provider: local-ollama,
                     model: "qwen2.5-coder:7b",
-                    costEurPer1kIn: 0.0,
-                    costEurPer1kOut: 0.0,
+                    costEurPer1mIn: 0.0,
+                    costEurPer1mOut: 0.0,
                 }
             summary:
                 {
                     provider: local-ollama,
                     model: "qwen2.5-coder:7b",
-                    costEurPer1kIn: 0.0,
-                    costEurPer1kOut: 0.0,
+                    costEurPer1mIn: 0.0,
+                    costEurPer1mOut: 0.0,
                 }
             pipeline-summary:
                 {
                     provider: local-ollama,
                     model: "qwen2.5-coder:7b",
-                    costEurPer1kIn: 0.0,
-                    costEurPer1kOut: 0.0,
+                    costEurPer1mIn: 0.0,
+                    costEurPer1mOut: 0.0,
                 }
             security-explain:
                 {
                     provider: local-ollama,
                     model: "qwen2.5-coder:7b",
-                    costEurPer1kIn: 0.0,
-                    costEurPer1kOut: 0.0,
+                    costEurPer1mIn: 0.0,
+                    costEurPer1mOut: 0.0,
                 }
             fix-planning: # UC2: decides which files an issue fix touches; cheap model, no code written
                 {
                     provider: local-ollama,
                     model: "qwen2.5-coder:7b",
-                    costEurPer1kIn: 0.0,
-                    costEurPer1kOut: 0.0,
+                    costEurPer1mIn: 0.0,
+                    costEurPer1mOut: 0.0,
                 }
             review-standard:
                 {
                     provider: corporate-gateway,
                     model: "default-coding-model",
-                    costEurPer1kIn: 0.0009,
-                    costEurPer1kOut: 0.0028,
+                    costEurPer1mIn: 0.9,
+                    costEurPer1mOut: 2.8,
                 }
             fixing:
                 {
                     provider: corporate-gateway,
                     model: "strong-coding-model",
-                    costEurPer1kIn: 0.0028,
-                    costEurPer1kOut: 0.0138,
+                    costEurPer1mIn: 2.8,
+                    costEurPer1mOut: 13.8,
                     # Optional, OpenAI-compatible providers only: none | minimal | low | medium | high.
                     # Reasoning models spend hidden tokens from the same output limit; keep it low for fixes.
                     reasoningEffort: low,

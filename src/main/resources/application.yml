@@ -90,50 +90,50 @@ willow:
                 {
                     provider: local-ollama,
                     model: "qwen2.5-coder:3b",
-                    costEurPer1kIn: 0.0009,
-                    costEurPer1kOut: 0.0028,
+                    costEurPer1mIn: 0.9,
+                    costEurPer1mOut: 2.8,
                 }
             summary:
                 {
                     provider: local-ollama,
                     model: "qwen2.5-coder:3b",
-                    costEurPer1kIn: 0.0009,
-                    costEurPer1kOut: 0.0028,
+                    costEurPer1mIn: 0.9,
+                    costEurPer1mOut: 2.8,
                 }
             pipeline-summary:
                 {
                     provider: local-ollama,
                     model: "qwen2.5-coder:3b",
-                    costEurPer1kIn: 0.0009,
-                    costEurPer1kOut: 0.0028,
+                    costEurPer1mIn: 0.9,
+                    costEurPer1mOut: 2.8,
                 }
             security-explain:
                 {
                     provider: local-ollama,
                     model: "qwen2.5-coder:3b",
-                    costEurPer1kIn: 0.0009,
-                    costEurPer1kOut: 0.0028,
+                    costEurPer1mIn: 0.9,
+                    costEurPer1mOut: 2.8,
                 }
             review-standard:
                 {
                     provider: local-ollama,
                     model: "qwen2.5-coder:3b",
-                    costEurPer1kIn: 0.0009,
-                    costEurPer1kOut: 0.0028,
+                    costEurPer1mIn: 0.9,
+                    costEurPer1mOut: 2.8,
                 }
             fix-planning:
                 {
                     provider: corporate-gateway,
                     model: "gemini-3.1-flash-lite",
-                    costEurPer1kIn: 0.0028,
-                    costEurPer1kOut: 0.0138,
+                    costEurPer1mIn: 0.5,
+                    costEurPer1mOut: 1.5,
                     reasoningTokenAllowance: 8000,
                 }
             fixing: {
                     provider: corporate-gateway,
                     model: "gemini-3.1-flash-lite",
-                    costEurPer1kIn: 0.0028,
-                    costEurPer1kOut: 0.0138,
+                    costEurPer1mIn: 0.5,
+                    costEurPer1mOut: 1.5,
                     # Extra output tokens on top of the answer limit, for hidden reasoning (the gateway may ignore
                     # reasoningEffort). The run budget still caps the total.
                     reasoningTokenAllowance: 16000,

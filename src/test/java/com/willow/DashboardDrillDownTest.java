@@ -32,8 +32,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "willow.security.bot-username=willow-bot",
         "willow.jira.enabled=false",
         "willow.observability.otlp.enabled=false",
-        "willow.models.routing.review-standard.costEurPer1kIn=0.001",
-        "willow.models.routing.review-standard.costEurPer1kOut=0.002"
+        "willow.models.routing.review-standard.costEurPer1mIn=1",
+        "willow.models.routing.review-standard.costEurPer1mOut=2"
 })
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class DashboardDrillDownTest {

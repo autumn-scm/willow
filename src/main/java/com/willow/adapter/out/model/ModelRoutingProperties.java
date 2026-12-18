@@ -31,8 +31,8 @@ public record ModelRoutingProperties(
     public record Route(
             String provider,
             String model,
-            double costEurPer1kIn,
-            double costEurPer1kOut,
+            double costEurPer1mIn,
+            double costEurPer1mOut,
             String reasoningEffort,
             Integer reasoningTokenAllowance
     ) {
@@ -60,8 +60,8 @@ public record ModelRoutingProperties(
             if (model == null || model.isBlank()) {
                 throw new IllegalArgumentException("Model route model must not be blank");
             }
-            if (!Double.isFinite(costEurPer1kIn) || costEurPer1kIn < 0
-                    || !Double.isFinite(costEurPer1kOut) || costEurPer1kOut < 0) {
+            if (!Double.isFinite(costEurPer1mIn) || costEurPer1mIn < 0
+                    || !Double.isFinite(costEurPer1mOut) || costEurPer1mOut < 0) {
                 throw new IllegalArgumentException("EUR token prices must be finite and non-negative");
             }
         }
