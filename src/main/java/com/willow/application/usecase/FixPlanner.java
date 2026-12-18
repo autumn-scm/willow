@@ -1,5 +1,6 @@
 package com.willow.application.usecase;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.willow.application.rules.RepositoryContext;
@@ -15,7 +16,6 @@ import com.willow.domain.service.RiskScorer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -43,6 +43,25 @@ final class FixPlanner {
     private static final int MAX_INSTRUCTION_CHARS = 600;
     private static final int MAX_SUMMARY_CHARS = 1_500;
     private static final int MAX_MODULE_CHARS = 80;
+    private static final int MAX_MISSING_ITEMS = 15;
+    private static final String REVIEW_INSTRUCTIONS = """
+            You check a proposed change against the issue it must implement. Do not write code.
+            Compare the changes with the issue description and with every acceptance criterion, one by one.
+            Return only one JSON object, without markdown fences:
+            {"complete": true or false,
+             "missing": ["<a requirement or acceptance criterion that the changes do not implement yet>"],
+             "files": [{"path": "<path>", "action": "CREATE|UPDATE|DELETE", "module": "<short module name>",
+                        "instructions": "<exactly what to add or change in this file>"}]}
+            Rules:
+            - "complete" is true only if every requirement and acceptance criterion is implemented, by these
+              changes or by code that already exists. Then leave "missing" and "files" empty.
+            - Otherwise list each unmet requirement under "missing", and under "files" every file that still has
+              to change, with instructions that name the methods, endpoints or tests to add. A file that was
+              already changed may be listed again with action UPDATE.
+            - Only ask for what the issue requires: no refactoring, renaming or style changes.
+            - Use UPDATE or DELETE only for files that exist, CREATE only for new files, and copy paths exactly
+              from the repository file list or from the changes.
+            """.strip();
     private static final Pattern WORD = Pattern.compile("[a-z0-9]{3,}");
     private static final Pattern TYPE_NAME = Pattern.compile("\\b[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*\\b");
     private static final Set<String> STOP_WORDS = Set.of(
@@ -98,7 +117,7 @@ final class FixPlanner {
                 String mismatch = files.size() > settings.maxFilesPerFix() ? ""
                         : mismatches(projectId, ref, files, provided);
                 if (mismatch.isEmpty()) {
-                    return build(root, files, provided, related, fallbackSummary);
+                    return build(root, files, provided, related, menu, fallbackSummary);
                 }
                 if (finalRound) {
                     throw new ModelOutputRejectedException(mismatch);
@@ -136,6 +155,82 @@ final class FixPlanner {
                     projectId, round, requests.size(), notFound.size());
         }
         throw new IllegalStateException("Planning ended without a plan");
+    }
+
+    /**
+     * What a completeness check found: whether the fix implements the whole issue, what is still missing, and the
+     * files to change for it (checked against the repository like a plan).
+     */
+    record Review(boolean complete, List<String> missing, List<FixPlan.PlannedFile> files) {}
+
+    /**
+     * Asks the planning model whether the changes made so far implement the issue and its acceptance criteria,
+     * and which files must still change if not.
+     *
+     * @param changesText the changes so far, as diffs or new file contents
+     * @param current     current text of every file the fix knows, with its changes applied; files read to check
+     *                    the answer are added to it
+     */
+    Review review(String projectId,
+                  String ref,
+                  RepositoryContext context,
+                  String issueBrief,
+                  FixPlan plan,
+                  String changesText,
+                  Map<String, String> current) {
+        List<String> excluded = context.rules().review().excludedPaths();
+        String feedback = null;
+        for (int attempt = 1; ; attempt++) {
+            ModelResponse response = promptPipeline.complete(new PromptInput(
+                    UseCaseType.ISSUE_FIX, REVIEW_INSTRUCTIONS, "gitlab_issue_fix_review",
+                    reviewContent(issueBrief, plan, changesText, feedback),
+                    projectId, context.agentsMd(), true, 2_000, 0.1, ROUTE));
+            JsonNode root = parse(response.content());
+            JsonNode completeNode = root.path("complete");
+            if (!completeNode.isBoolean()) {
+                throw new ModelOutputRejectedException(
+                        "The completeness check must answer \"complete\": true or false");
+            }
+            List<String> missing = new ArrayList<>();
+            for (JsonNode item : root.path("missing")) {
+                if (item.isTextual() && !item.asText().isBlank() && missing.size() < MAX_MISSING_ITEMS) {
+                    missing.add(cap(item.asText(), MAX_INSTRUCTION_CHARS));
+                }
+            }
+            if (completeNode.asBoolean()) {
+                return new Review(true, List.of(), List.of());
+            }
+            List<FixPlan.PlannedFile> files = plannedFiles(root);
+            if (files.isEmpty()) {
+                return new Review(false, missing, List.of());
+            }
+            checkStructure(files, excluded);
+            String mismatch = mismatches(projectId, ref, files, current);
+            if (mismatch.isEmpty()) {
+                return new Review(false, missing, files);
+            }
+            if (attempt >= 2) {
+                throw new ModelOutputRejectedException(mismatch);
+            }
+            LOGGER.warn("Completeness check answer rejected, asking again: projectId={}, reason={}",
+                    projectId, mismatch);
+            feedback = mismatch;
+        }
+    }
+
+    private String reviewContent(String issueBrief, FixPlan plan, String changesText, String feedback) {
+        StringBuilder content = new StringBuilder(FixPrompts.clip(issueBrief, 8_000))
+                .append("\n\nPlan that was followed: ").append(plan.summary())
+                .append("\n\nChanges made so far:\n").append(changesText);
+        if (!plan.repositoryPaths().isEmpty()) {
+            content.append("\n\nRepository file list (paths most related to the issue):\n");
+            plan.repositoryPaths().forEach(path -> content.append(path).append('\n'));
+        }
+        if (feedback != null) {
+            content.append("\n\nYour previous answer was rejected: ").append(feedback)
+                    .append("\nReturn a corrected answer. Use CREATE only for files that do not exist yet.");
+        }
+        return content.toString();
     }
 
     private static void checkStructure(List<FixPlan.PlannedFile> files, List<String> excluded) {
@@ -182,6 +277,7 @@ final class FixPlanner {
                           List<FixPlan.PlannedFile> files,
                           Map<String, String> provided,
                           Map<String, String> related,
+                          List<String> menu,
                           String fallbackSummary) {
         String summary = cap(text(root, "summary"), MAX_SUMMARY_CHARS);
         if (summary == null || summary.isBlank()) {
@@ -191,7 +287,7 @@ final class FixPlanner {
         if (commitMessage == null || commitMessage.isBlank()) {
             commitMessage = summary.lines().findFirst().orElse(summary).strip();
         }
-        return new FixPlan(summary.strip(), commitMessage.strip(), files, provided, related);
+        return new FixPlan(summary.strip(), commitMessage.strip(), files, provided, related, menu);
     }
 
     private List<FixPlan.PlannedFile> plannedFiles(JsonNode root) {
@@ -202,13 +298,8 @@ final class FixPlanner {
                 throw new ModelOutputRejectedException("The planning model listed a file without a path");
             }
             String action = text(node, "action");
-            FileChange.Action parsed;
-            try {
-                String normalized = action == null ? "UPDATE" : action.strip().toUpperCase(Locale.ROOT);
-                parsed = "MODIFY".equals(normalized) ? FileChange.Action.UPDATE : FileChange.Action.valueOf(normalized);
-            } catch (IllegalArgumentException exception) {
-                throw new ModelOutputRejectedException("The planning model used an unsupported file action", exception);
-            }
+            FileChange.Action parsed = action == null ? FileChange.Action.UPDATE
+                    : FileActions.parse(action, "The planning model");
             files.add(new FixPlan.PlannedFile(path.strip().replace('\\', '/'), parsed,
                     cap(text(node, "module"), MAX_MODULE_CHARS),
                     cap(text(node, "instructions"), MAX_INSTRUCTION_CHARS)));
@@ -231,13 +322,14 @@ final class FixPlanner {
             throw new ModelOutputRejectedException("The planning model returned an empty plan");
         }
         try {
-            JsonNode root = objectMapper.readTree(ModelJson.object(content));
+            JsonNode root = ModelJson.parse(objectMapper, content);
             if (!root.isObject()) {
                 throw new ModelOutputRejectedException("The planning model response must be a JSON object");
             }
             return root;
-        } catch (IOException exception) {
-            throw new ModelOutputRejectedException("The planning model returned invalid JSON", exception);
+        } catch (JsonProcessingException exception) {
+            throw new ModelOutputRejectedException("The planning model returned invalid JSON ("
+                    + ModelJson.describe(exception) + ")", exception);
         }
     }
 

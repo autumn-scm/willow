@@ -41,6 +41,8 @@ willow:
         planning-budget-share: 0.25 # share of the run's tokens and EUR that planning may use
         step-max-output-tokens: 8000
         max-related-files: 6 # files declaring types the issue and the read files use (enums, DTOs), shown read-only; 0 = off
+        max-completion-rounds: 2 # times the fix is checked against the issue and extended with what is missing; 0 = off
+        completion-budget-share: 0.3 # share of the budget left after planning kept back for those checks and changes
     security:
         gitlab-webhook-secret: ${GITLAB_WEBHOOK_SECRET:}
         gitlab-webhook-signing-token: ${GITLAB_WEBHOOK_SIGNING_TOKEN:}

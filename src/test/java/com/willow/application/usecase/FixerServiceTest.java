@@ -40,6 +40,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -56,9 +57,9 @@ class FixerServiceTest {
     private final PromptPipeline promptPipeline = mock(PromptPipeline.class);
     private final GuardrailsService guardrails = new GuardrailsService(
             (projectId, tag, count) -> {});
-    private final FixerService service = new FixerService(
-            scmPort, rulesLoader, promptPipeline, guardrails, pipelineFixAttemptPort, new ObjectMapper(),
-            botIdentity, 8, Clock.fixed(Instant.parse("2026-12-06T15:00:00Z"), ZoneOffset.UTC));
+    /** Most tests cover planning and generation; the completeness check has its own tests below. */
+    private static final FixerProperties NO_COMPLETENESS_CHECK = FixerProperties.defaults().withMaxCompletionRounds(0);
+    private final FixerService service = serviceWith(NO_COMPLETENESS_CHECK);
 
     @Test
     void readyIssueGeneratesBranchCommitMergeRequestAndLabelTransition() {
@@ -175,9 +176,11 @@ class FixerServiceTest {
     @Test
     void renamedIdentityUsesConfiguredWorkflowNamesOnly() {
         BotIdentity renamedIdentity = new BotIdentity("Team Helper");
-        FixerService renamedService = new FixerService(
-                scmPort, rulesLoader, promptPipeline, guardrails, pipelineFixAttemptPort, new ObjectMapper(),
-                renamedIdentity, 8, Clock.fixed(Instant.parse("2026-12-06T15:00:00Z"), ZoneOffset.UTC));
+        FixerService renamedService = new FixerService(scmPort, rulesLoader, promptPipeline, guardrails,
+                pipelineFixAttemptPort, new ObjectMapper(), renamedIdentity,
+                new UseCaseFailureNotifier(scmPort, guardrails, renamedIdentity),
+                new PromptInjectionGuard((project, tag, count) -> {}), NO_COMPLETENESS_CHECK,
+                Clock.fixed(Instant.parse("2026-12-06T15:00:00Z"), ZoneOffset.UTC));
         when(scmPort.getIssue("project", "42")).thenReturn(new IssueDetails(
                 "id", "42", "project", "Fix parser", "## Acceptance Criteria\n- Parse input",
                 "alice", List.of("team-helper::ready"), "opened", "issue-url"));
@@ -308,9 +311,7 @@ class FixerServiceTest {
 
     @Test
     void issueFixContextUsesConfiguredMaximumFileCount() {
-        FixerService oneFileContextService = new FixerService(
-                scmPort, rulesLoader, promptPipeline, guardrails, pipelineFixAttemptPort, new ObjectMapper(),
-                botIdentity, 1, Clock.fixed(Instant.parse("2026-12-06T15:00:00Z"), ZoneOffset.UTC));
+        FixerService oneFileContextService = serviceWith(NO_COMPLETENESS_CHECK.withMaxContextFiles(1));
         when(scmPort.getIssue("project", "42")).thenReturn(new IssueDetails(
                 "id", "42", "project", "Fix parser",
                 "Implement src/One.java and src/Two.java\n## Acceptance Criteria\n- Parse input",
@@ -449,8 +450,8 @@ class FixerServiceTest {
                 .hasMessageContaining("invalid JSON");
 
         verify(scmPort, never()).createBranch(any(), any(), any());
-        verify(scmPort).replyToDiscussion("project", "7", "discussion",
-                "Willow was not able to answer due to: Fixing model returned invalid JSON");
+        verify(scmPort).replyToDiscussion(eq("project"), eq("7"), eq("discussion"), argThat(comment ->
+                comment.startsWith("Willow was not able to answer due to: Fixing model returned invalid JSON (line 1")));
     }
 
     @Test
@@ -595,7 +596,7 @@ class FixerServiceTest {
 
     @Test
     void plansBeyondTheFileLimitAreSentBackWithARequestToSplitInsteadOfBeingAttempted() {
-        FixerService limited = serviceWith(FixerProperties.defaults().withMaxFilesPerFix(2));
+        FixerService limited = serviceWith(NO_COMPLETENESS_CHECK.withMaxFilesPerFix(2));
         readyIssue("Rework everything.");
         when(rulesLoader.load("project")).thenReturn(context());
         when(promptPipeline.complete(any(PromptInput.class))).thenReturn(reply("""
@@ -927,7 +928,7 @@ class FixerServiceTest {
 
     @Test
     void relatedFileLookupCanBeTurnedOff() {
-        FixerService noRelated = serviceWith(FixerProperties.defaults().withMaxRelatedFiles(0));
+        FixerService noRelated = serviceWith(NO_COMPLETENESS_CHECK.withMaxRelatedFiles(0));
         readyIssue("Cancel a shipment only while its ShipmentStatus is CREATED.");
         when(rulesLoader.load("project")).thenReturn(context());
         when(scmPort.listRepositoryFiles(eq("project"), eq("main"), anyInt()))
@@ -1146,6 +1147,222 @@ class FixerServiceTest {
                         "head", "base", false, "willow", List.of(), "opened", "url"));
 
         assertThat(service.fixIssue(issueTask())).isEqualTo(RunStatus.COMPLETED);
+        verify(scmPort).commitChanges(eq("project"), any(), any(), eq(List.of(new FileChange(
+                "src/Parser.java", FileChange.Action.UPDATE, "class Parser { int x; }"))));
+    }
+
+    @Test
+    void completenessCheckFindsMissingWorkWhichIsGeneratedOnTopOfTheEarlierChangesBeforeCommitting() {
+        readyIssue("Customers can deactivate their account");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getFileContent("project", "src/CustomerService.java", "main"))
+                .thenReturn(Optional.of("class CustomerService {\n}\n"));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(reply("""
+                {"summary":"Add deactivation","commitMessage":"Add deactivation","files":[
+                  {"path":"src/Deactivation.java","action":"CREATE","module":"customer","instructions":"New type"}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/Deactivation.java","action":"CREATE",
+                  "content":"class Deactivation {\\n}\\n"}]}
+                """), reply("""
+                {"complete":false,"missing":["CustomerService has no deactivate method"],"files":[
+                  {"path":"src/CustomerService.java","action":"UPDATE","module":"customer",
+                   "instructions":"Add deactivate()"},
+                  {"path":"src/Deactivation.java","action":"UPDATE","module":"customer",
+                   "instructions":"Add a reason"}]}
+                """), reply("""
+                {"changes":[
+                  {"filePath":"src/CustomerService.java","action":"UPDATE",
+                   "edits":[{"search":"class CustomerService {","replace":"class CustomerService {\\n    void deactivate() {}"}]},
+                  {"filePath":"src/Deactivation.java","action":"UPDATE",
+                   "edits":[{"search":"class Deactivation {","replace":"class Deactivation {\\n    String reason;"}]}]}
+                """), reply("""
+                {"complete":true,"missing":[],"files":[]}
+                """));
+        when(scmPort.createMergeRequest(any(), any(), any(), any(), any(), any()))
+                .thenReturn(new MergeRequestDetails("mr", "12", "project", "Fix", "", "willow/issue-42", "main",
+                        "head", "base", false, "willow", List.of(), "opened", "url"));
+        FixerService checked = serviceWith(FixerProperties.defaults());
+
+        assertThat(checked.fixIssue(issueTask())).isEqualTo(RunStatus.COMPLETED);
+
+        ArgumentCaptor<PromptInput> prompts = ArgumentCaptor.forClass(PromptInput.class);
+        verify(promptPipeline, times(5)).complete(prompts.capture());
+        PromptInput firstCheck = prompts.getAllValues().get(2);
+        assertThat(firstCheck.modelRoute()).isEqualTo("fix-planning");
+        assertThat(firstCheck.forgeContent()).contains("Customers can deactivate their account",
+                "New file src/Deactivation.java", "class Deactivation {");
+        // The follow-up step is told what is missing and edits the file as the first step left it.
+        assertThat(prompts.getAllValues().get(3).forgeContent())
+                .contains("Still missing:\n- CustomerService has no deactivate method", "class Deactivation {\n}");
+        PromptInput secondCheck = prompts.getAllValues().get(4);
+        assertThat(secondCheck.forgeContent()).contains("Changed file src/CustomerService.java (diff):",
+                "+    void deactivate() {}");
+        // A file created earlier stays a CREATE with its completed content.
+        verify(scmPort).commitChanges(eq("project"), any(), eq("Add deactivation"), eq(List.of(
+                new FileChange("src/Deactivation.java", FileChange.Action.CREATE,
+                        "class Deactivation {\n    String reason;\n}\n"),
+                new FileChange("src/CustomerService.java", FileChange.Action.UPDATE,
+                        "class CustomerService {\n    void deactivate() {}\n}\n"))));
+        ArgumentCaptor<String> description = ArgumentCaptor.forClass(String.class);
+        verify(scmPort).createMergeRequest(eq("project"), any(), eq("main"), any(), description.capture(), any());
+        assertThat(description.getValue())
+                .contains("`src/Deactivation.java` (CREATE): New type; Add a reason",
+                        "`src/CustomerService.java` (UPDATE): Add deactivate()")
+                .doesNotContain("Not complete yet");
+    }
+
+    @Test
+    void whatTheCheckStillFindsMissingAtTheRoundLimitIsListedInTheMergeRequest() {
+        readyIssue("Fix src/Parser.java");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getFileContent("project", "src/Parser.java", "main"))
+                .thenReturn(Optional.of("class Parser {}"));
+        ModelResponse incomplete = reply("""
+                {"complete":false,"missing":["Invalid input is not rejected"],"files":[
+                  {"path":"src/Parser.java","action":"UPDATE","instructions":"Reject invalid input"}]}
+                """);
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(reply("""
+                {"summary":"Fix parser","files":[{"path":"src/Parser.java","action":"UPDATE"}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/Parser.java","action":"UPDATE",
+                  "edits":[{"search":"class Parser {}","replace":"class Parser { int x; }"}]}]}
+                """), incomplete, reply("""
+                {"changes":[{"filePath":"src/Parser.java","action":"UPDATE",
+                  "edits":[{"search":"int x;","replace":"int x; int y;"}]}]}
+                """), incomplete);
+        when(scmPort.createMergeRequest(any(), any(), any(), any(), any(), any()))
+                .thenReturn(new MergeRequestDetails("mr", "12", "project", "Fix", "", "willow/issue-42", "main",
+                        "head", "base", false, "willow", List.of(), "opened", "url"));
+        FixerService checked = serviceWith(FixerProperties.defaults().withMaxCompletionRounds(1));
+
+        assertThat(checked.fixIssue(issueTask())).isEqualTo(RunStatus.COMPLETED);
+
+        verify(promptPipeline, times(5)).complete(any(PromptInput.class));
+        verify(scmPort).commitChanges(eq("project"), any(), any(), eq(List.of(new FileChange(
+                "src/Parser.java", FileChange.Action.UPDATE, "class Parser { int x; int y; }"))));
+        ArgumentCaptor<String> description = ArgumentCaptor.forClass(String.class);
+        verify(scmPort).createMergeRequest(eq("project"), any(), eq("main"), any(), description.capture(), any());
+        assertThat(description.getValue()).contains("**Not complete yet.**", "- Invalid input is not rejected");
+    }
+
+    @Test
+    void anUnusableCompletenessAnswerPublishesTheFixWithANoteInsteadOfFailingTheRun() {
+        readyIssue("Fix src/Parser.java");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getFileContent("project", "src/Parser.java", "main"))
+                .thenReturn(Optional.of("class Parser {}"));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(reply("""
+                {"summary":"Fix parser","files":[{"path":"src/Parser.java","action":"UPDATE"}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/Parser.java","action":"UPDATE",
+                  "edits":[{"search":"class Parser {}","replace":"class Parser { int x; }"}]}]}
+                """), reply("""
+                {"looksGood":"yes"}
+                """));
+        when(scmPort.createMergeRequest(any(), any(), any(), any(), any(), any()))
+                .thenReturn(new MergeRequestDetails("mr", "12", "project", "Fix", "", "willow/issue-42", "main",
+                        "head", "base", false, "willow", List.of(), "opened", "url"));
+        FixerService checked = serviceWith(FixerProperties.defaults());
+
+        assertThat(checked.fixIssue(issueTask())).isEqualTo(RunStatus.COMPLETED);
+
+        ArgumentCaptor<String> description = ArgumentCaptor.forClass(String.class);
+        verify(scmPort).createMergeRequest(eq("project"), any(), eq("main"), any(), description.capture(), any());
+        assertThat(description.getValue()).contains("**Not complete yet.**",
+                "The completeness check could not finish", "please compare the changes with the issue yourself");
+    }
+
+    @Test
+    void lineDiffShowsChangedLinesWithContextAndTheNewLineNumber() {
+        String before = "a\nb\nc\nd\ne\nf\ng\nh\n";
+        String after = "a\nb\nc\nd\nE\nf\ng\nh\ni\n";
+
+        assertThat(LineDiff.unified(before, after, 1)).isEqualTo("""
+                @@ line 4 @@
+                 d
+                -e
+                +E
+                 f
+                @@ line 8 @@
+                 h
+                +i
+                \s
+                """);
+        assertThat(LineDiff.unified("same", "same", 3)).isEmpty();
+    }
+
+    @Test
+    void answerWithRawLineBreaksInsideStringsAndTrailingCommasIsAccepted() {
+        readyIssue("Fix src/Parser.java");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getFileContent("project", "src/Parser.java", "main"))
+                .thenReturn(Optional.of("class Parser {}"));
+        // A real line break inside the "replace" string and a comma after the last list item: not strict JSON.
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(reply("""
+                {"summary":"Fix parser","files":[{"path":"src/Parser.java","action":"UPDATE"},]}
+                """), reply("{\"changes\":[{\"filePath\":\"src/Parser.java\",\"action\":\"UPDATE\",\"edits\":"
+                + "[{\"search\":\"class Parser {}\",\"replace\":\"class Parser {\n    int x;\n}\"},]},]}"));
+        when(scmPort.createMergeRequest(any(), any(), any(), any(), any(), any()))
+                .thenReturn(new MergeRequestDetails("mr", "12", "project", "Fix", "", "willow/issue-42", "main",
+                        "head", "base", false, "willow", List.of(), "opened", "url"));
+
+        assertThat(service.fixIssue(issueTask())).isEqualTo(RunStatus.COMPLETED);
+        verify(scmPort).commitChanges(eq("project"), any(), any(), eq(List.of(new FileChange(
+                "src/Parser.java", FileChange.Action.UPDATE, "class Parser {\n    int x;\n}"))));
+    }
+
+    @Test
+    void invalidJsonIsRetriedWithThePositionAndKindOfTheError() {
+        readyIssue("Fix src/Parser.java");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getFileContent("project", "src/Parser.java", "main"))
+                .thenReturn(Optional.of("class Parser {}"));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(reply("""
+                {"summary":"Fix parser","files":[{"path":"src/Parser.java","action":"UPDATE"}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/Parser.java","action":"UPDATE",
+                  "edits":[{"search":"class Parser {}","replace":"String s = "x";"}]}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/Parser.java","action":"UPDATE",
+                  "edits":[{"search":"class Parser {}","replace":"class Parser { int x; }"}]}]}
+                """));
+        when(scmPort.createMergeRequest(any(), any(), any(), any(), any(), any()))
+                .thenReturn(new MergeRequestDetails("mr", "12", "project", "Fix", "", "willow/issue-42", "main",
+                        "head", "base", false, "willow", List.of(), "opened", "url"));
+
+        assertThat(service.fixIssue(issueTask())).isEqualTo(RunStatus.COMPLETED);
+
+        ArgumentCaptor<PromptInput> prompts = ArgumentCaptor.forClass(PromptInput.class);
+        verify(promptPipeline, times(3)).complete(prompts.capture());
+        assertThat(prompts.getAllValues().get(2).forgeContent())
+                .contains("Fixing model returned invalid JSON (line 2, column", "Escape every double quote");
+    }
+
+    @Test
+    void commonSynonymsForTheFileActionAreAcceptedAndAnUnknownOneIsNamedInTheRetry() {
+        readyIssue("Fix src/Parser.java");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getFileContent("project", "src/Parser.java", "main"))
+                .thenReturn(Optional.of("class Parser {}"));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(reply("""
+                {"summary":"Fix parser","files":[{"path":"src/Parser.java","action":"Modify"}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/Parser.java","action":"frobnicate",
+                  "edits":[{"search":"class Parser {}","replace":"class Parser { int x; }"}]}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/Parser.java","action":"EDIT",
+                  "edits":[{"search":"class Parser {}","replace":"class Parser { int x; }"}]}]}
+                """));
+        when(scmPort.createMergeRequest(any(), any(), any(), any(), any(), any()))
+                .thenReturn(new MergeRequestDetails("mr", "12", "project", "Fix", "", "willow/issue-42", "main",
+                        "head", "base", false, "willow", List.of(), "opened", "url"));
+
+        assertThat(service.fixIssue(issueTask())).isEqualTo(RunStatus.COMPLETED);
+
+        ArgumentCaptor<PromptInput> prompts = ArgumentCaptor.forClass(PromptInput.class);
+        verify(promptPipeline, times(3)).complete(prompts.capture());
+        assertThat(prompts.getAllValues().get(2).forgeContent()).contains(
+                "unsupported file action (\"FROBNICATE\"); the action must be exactly CREATE, UPDATE or DELETE");
         verify(scmPort).commitChanges(eq("project"), any(), any(), eq(List.of(new FileChange(
                 "src/Parser.java", FileChange.Action.UPDATE, "class Parser { int x; }"))));
     }

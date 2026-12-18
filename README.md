@@ -237,7 +237,11 @@ for non-secret application settings. Important settings include:
   `planning-budget-share`, `step-max-output-tokens` and `max-related-files` (files for
   types the issue and the read files use, such as an enum, shown read-only;
   default `6`, `0` turns it off) tune the rest (see
-  `application.yml`).
+  `application.yml`). Before publishing, the cheap planning model checks the
+  result against the issue and its acceptance criteria; what is missing is
+  generated and checked again, up to `max-completion-rounds` (default `2`, `0`
+  turns it off) with `completion-budget-share` (default `0.3`) of the budget
+  kept for it. Gaps that remain are listed under "Not complete yet" in the MR.
 - `willow.budgets.default-max-tokens-per-job` and
   `willow.budgets.default-max-cost-eur-per-job` — per-run LLM budgets (defaults
   `32000` tokens and `0.25` EUR).
