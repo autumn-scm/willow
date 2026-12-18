@@ -27,6 +27,12 @@ public final class RunBudgetContext {
     private String resolvedMergeRequestIid;
     private String proposedMergeRequestIid;
     private boolean fixAttempt;
+    private boolean sliceOpen;
+    private String sliceLabel;
+    private int sliceMaxTokens;
+    private double sliceMaxCostEur;
+    private int sliceStartTokens;
+    private double sliceStartCostEur;
 
     public RunBudgetContext(int maxTokensPerJob, double maxCostEurPerJob) {
         this(maxTokensPerJob, maxCostEurPerJob, Duration.ofMinutes(5));
@@ -57,7 +63,55 @@ public final class RunBudgetContext {
             throw new BudgetExceededException(
                     "Token budget exceeded: %d >= %d".formatted(totalTokens(), maxTokensPerJob));
         }
+        if (sliceOpen) {
+            int sliceTokens = totalTokens() - sliceStartTokens;
+            if (sliceTokens >= sliceMaxTokens) {
+                throw new BudgetExceededException("Token budget exceeded for %s: %d >= %d"
+                        .formatted(sliceLabel, sliceTokens, sliceMaxTokens));
+            }
+            double sliceCost = costEur - sliceStartCostEur;
+            if (sliceCost >= sliceMaxCostEur) {
+                throw new BudgetExceededException("EUR budget exceeded for %s: %.6f >= %.6f"
+                        .formatted(sliceLabel, sliceCost, sliceMaxCostEur));
+            }
+        }
         assertWithinTimeBudget();
+    }
+
+    /**
+     * Limits what the work done until the returned slice is closed may spend, so one step of a
+     * multi-step run cannot use up the allowance of the others. The run's own limits still apply.
+     */
+    public synchronized Slice openSlice(String label, int maxTokens, double maxCostEur) {
+        if (sliceOpen) {
+            throw new IllegalStateException("A budget slice is already open: " + sliceLabel);
+        }
+        if (maxTokens < 0 || !Double.isFinite(maxCostEur) || maxCostEur < 0.0) {
+            throw new IllegalArgumentException("Slice limits must be finite and >= 0");
+        }
+        this.sliceOpen = true;
+        this.sliceLabel = label;
+        this.sliceMaxTokens = maxTokens;
+        this.sliceMaxCostEur = maxCostEur;
+        this.sliceStartTokens = totalTokens();
+        this.sliceStartCostEur = costEur;
+        return new Slice();
+    }
+
+    private synchronized void closeSlice() {
+        this.sliceOpen = false;
+        this.sliceLabel = null;
+    }
+
+    /** Handle for an open budget slice; close it to lift the slice limits. */
+    public final class Slice implements AutoCloseable {
+        private Slice() {
+        }
+
+        @Override
+        public void close() {
+            closeSlice();
+        }
     }
 
     public void assertWithinTimeBudget() {
@@ -138,8 +192,16 @@ public final class RunBudgetContext {
         return maxCostEurPerJob;
     }
 
-    public long remainingTokens() {
-        return Math.max(0, maxTokensPerJob - totalTokens());
+    public synchronized long remainingTokens() {
+        long remaining = Math.max(0, maxTokensPerJob - totalTokens());
+        if (sliceOpen) {
+            remaining = Math.min(remaining, Math.max(0, sliceMaxTokens - (totalTokens() - sliceStartTokens)));
+        }
+        return remaining;
+    }
+
+    public synchronized double remainingCostEur() {
+        return Math.max(0.0, maxCostEurPerJob - costEur);
     }
 
     public long remainingNanos() {

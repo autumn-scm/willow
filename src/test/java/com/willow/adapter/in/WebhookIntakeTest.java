@@ -47,6 +47,9 @@ import static org.assertj.core.api.Assertions.assertThat;
                 "willow.security.gitlab-webhook-secret=test-webhook-secret",
                 "willow.budgets.default-max-cost-eur-per-job=0",
                 "willow.budgets.default-max-duration-per-job=2s",
+                "willow.budgets.issue-fix.max-tokens-per-job=90000",
+                "willow.budgets.issue-fix.max-cost-eur-per-job=1.5",
+                "willow.budgets.issue-fix.max-duration-per-job=10m",
                 "willow.observability.otlp.enabled=false"
         })
 @Import({
@@ -371,6 +374,51 @@ class WebhookIntakeTest {
 
         assertThat(actionCalled.await(3, TimeUnit.SECONDS)).isTrue();
         awaitKpi("BUDGET_EXCEEDED");
+    }
+
+    @Test
+    void issueFixRunsGetTheirOwnLargerBudgetWhileOtherUseCasesKeepTheDefault() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<RunBudgetContext> issueFixBudget =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<RunBudgetContext> reviewBudget =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        CountDownLatch finished = new CountDownLatch(2);
+
+        dispatcher.dispatch(testTask(UseCaseType.ISSUE_FIX, "issue-fix-budget-lock"), () -> {
+            issueFixBudget.set(RunBudgetContext.CURRENT.get());
+            finished.countDown();
+            return RunStatus.COMPLETED;
+        });
+        dispatcher.dispatch(testTask(UseCaseType.MR_REVIEW, "review-budget-lock"), () -> {
+            reviewBudget.set(RunBudgetContext.CURRENT.get());
+            finished.countDown();
+            return RunStatus.COMPLETED;
+        });
+
+        assertThat(finished.await(3, TimeUnit.SECONDS)).isTrue();
+        assertThat(issueFixBudget.get().maxTokensPerJob()).isEqualTo(90_000);
+        assertThat(issueFixBudget.get().maxCostEurPerJob()).isEqualTo(1.5);
+        assertThat(issueFixBudget.get().maxDurationMillis()).isEqualTo(600_000);
+        assertThat(reviewBudget.get().maxTokensPerJob()).isEqualTo(32_000);
+        assertThat(reviewBudget.get().maxCostEurPerJob()).isZero();
+        assertThat(reviewBudget.get().maxDurationMillis()).isEqualTo(2_000);
+    }
+
+    @Test
+    void rejectedModelOutputIsRecordedAsAFailedRunWithItsReason() throws Exception {
+        WebhookTask task = new WebhookTask(
+                UseCaseType.ISSUE_FIX, "rejected-output-test", "ISSUE", "9", "rejected-output-lock", Map.of());
+
+        dispatcher.dispatch(task, () -> {
+            throw new com.willow.domain.model.ModelOutputRejectedException("The plan changes src/A.java but "
+                    + "that file does not exist");
+        });
+
+        awaitKpi("FAILED", "rejected-output-test", "9");
+        String summary = jdbcClient.sql("SELECT decision_summary FROM kpi_logs WHERE project_id = :projectId")
+                .param("projectId", "rejected-output-test").query(String.class).single();
+        assertThat(summary).isEqualTo("Model output rejected: The plan changes src/A.java but that file "
+                + "does not exist");
     }
 
     @Test

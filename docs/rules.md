@@ -175,7 +175,10 @@ imports.
 Model routes and per-run limits are service-wide settings, not repository
 rules. Configure `willow.budgets.default-max-tokens-per-job`,
 `willow.budgets.default-max-cost-eur-per-job`, and `willow.models.providers`
-or `willow.models.routing` in `src/main/resources/application.yml`.
+or `willow.models.routing` in `src/main/resources/application.yml`. A use case
+can have its own limits with `willow.budgets.<use-case>.max-*-per-job` (issue
+fixes do), and `willow.fixer.max-files-per-fix` sets how large an issue fix
+Willow attempts before asking for the issue to be split.
 
 ## `AGENTS.md`
 

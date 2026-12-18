@@ -67,21 +67,21 @@ and metrics across restarts.
    `GITLAB_WEBHOOK_SIGNING_TOKEN`). Configure the model endpoint as needed. For
    the default local model, install Ollama and pull it:
 
-   ```powershell
-   ollama pull qwen2.5-coder:3b
-   ```
+    ```powershell
+    ollama pull qwen2.5-coder:3b
+    ```
 
 2. Ensure Java 25 is available, then run Willow from the repository root:
 
-   ```powershell
-   .\mvnw.cmd spring-boot:run
-   ```
+    ```powershell
+    .\mvnw.cmd spring-boot:run
+    ```
 
 3. Run tests with:
 
-   ```powershell
-   .\mvnw.cmd test
-   ```
+    ```powershell
+    .\mvnw.cmd test
+    ```
 
 Spring imports `.env` as a Java properties file from the current working
 directory. Use plain `KEY=value` entries without quotes; quotes can become part
@@ -97,16 +97,16 @@ storage if its webhook-deduplication history and metrics must survive restarts.
    webhook authentication described below.
 2. Build and start:
 
-   ```powershell
-   docker compose up --build -d
-   ```
+    ```powershell
+    docker compose up --build -d
+    ```
 
 3. Check startup and health:
 
-   ```powershell
-   docker compose ps
-   docker compose logs -f willow
-   ```
+    ```powershell
+    docker compose ps
+    docker compose logs -f willow
+    ```
 
 The container listens on port `8080`. Compose persists SQLite in the
 `willow-data` volume and Trivy's vulnerability database cache in
@@ -162,12 +162,12 @@ Keep webhook secrets private. Use HTTPS between GitLab and Willow.
 
 Enable the webhook event types needed for your workflows:
 
-| GitLab event | Willow behavior |
-| --- | --- |
-| Issues | Triage on issue open and relevant updates; issue fixing when the bot's `ready` label is newly applied. |
-| Merge requests | Review and security scan on open/reopen and updates that include a new revision. |
-| Comments / notes | Review-comment fix when a new MR discussion note mentions the bot identity. |
-| Pipeline events | Failure summary for failed pipelines associated with an MR or a branch that can be resolved to an open MR. |
+| GitLab event     | Willow behavior                                                                                            |
+| ---------------- | ---------------------------------------------------------------------------------------------------------- |
+| Issues           | Triage on issue open and relevant updates; issue fixing when the bot's `ready` label is newly applied.     |
+| Merge requests   | Review and security scan on open/reopen and updates that include a new revision.                           |
+| Comments / notes | Review-comment fix when a new MR discussion note mentions the bot identity.                                |
+| Pipeline events  | Failure summary for failed pipelines associated with an MR or a branch that can be resolved to an open MR. |
 
 Willow ignores webhooks authored by the configured bot username. Issue label-only
 updates do not retrigger triage. Mention and ready-label values are based on
@@ -186,32 +186,32 @@ All application environment-variable placeholders are listed in
 [`application.yml`](src/main/resources/application.yml). Blank values mean a
 feature/credential is unset unless noted.
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `WILLOW_DB_PATH` | `./data/willow.db` | SQLite database file. In Compose it is set to `/data/willow.db` on the persistent volume. |
-| `WILLOW_BOT_NAME` | `Willow` | Display name and source for generated workflow identifiers. |
-| `WILLOW_TEMP_DIR` | `/tmp/willow-workspaces` | Parent directory for temporary security-scan workspaces; Compose sets this inside the container. |
-| `GITLAB_BASE_URL` | `https://gitlab.com/api/v4` | GitLab API root, including `/api/v4`. |
-| `GITLAB_PRIVATE_TOKEN` | *(empty)* | Token used for GitLab REST API requests. |
-| `GITLAB_WEBHOOK_SECRET` | *(empty)* | Optional legacy `X-Gitlab-Token` webhook secret. |
-| `GITLAB_WEBHOOK_SIGNING_TOKEN` | *(empty)* | Optional `whsec_...` key for signed GitLab webhooks. |
-| `GITLAB_BOT_USERNAME` | *(empty)* | Exact GitLab bot/service-account username. Used to filter bot-authored events and recognize generated bot mentions. |
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama endpoint. In Compose, the default is overridden to `http://host.docker.internal:11434`. |
-| `LLM_GATEWAY_URL` | `https://llm-gateway.internal/v1` | Base URL for the configured OpenAI-compatible provider. |
-| `LLM_GATEWAY_API_KEY` | *(empty)* | API key for that provider, if required. |
-| `JIRA_ENABLED` | `false` | Enables optional Jira lookups and MR linking. |
-| `JIRA_BASE_URL` | *(empty)* | Jira instance URL. |
-| `JIRA_USERNAME` | *(empty)* | Jira account username/email for API authentication. |
-| `JIRA_API_TOKEN` | *(empty)* | Jira API token. |
-| `JIRA_ACCEPTANCE_CRITERIA_FIELD` | `customfield_10000` | Jira field ID used to read acceptance criteria. |
-| `JIRA_WEBHOOK_SECRET` | *(empty)* | Reserved configuration; no Jira webhook endpoint is currently exposed. |
-| `SEMGREP_BIN` | `semgrep` | Executable path/name for Semgrep. |
-| `GITLEAKS_BIN` | `gitleaks` | Executable path/name for Gitleaks. |
-| `TRIVY_BIN` | `trivy` | Executable path/name for Trivy. |
-| `OTLP_METRICS_ENABLED` | `false` | Enables OpenTelemetry Protocol (OTLP) metrics export. |
-| `OTLP_METRICS_URL` | `http://localhost:4318/v1/metrics` | OTLP metrics endpoint. |
-| `OTLP_TRACING_ENABLED` | `true` | Enables OpenTelemetry trace export for atomic runs and model/tool calls. |
-| `OTLP_TRACING_ENDPOINT` | `http://localhost:4317` | OTLP gRPC endpoint for run, model, and tool traces. |
+| Variable                         | Default                            | Purpose                                                                                                             |
+| -------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `WILLOW_DB_PATH`                 | `./data/willow.db`                 | SQLite database file. In Compose it is set to `/data/willow.db` on the persistent volume.                           |
+| `WILLOW_BOT_NAME`                | `Willow`                           | Display name and source for generated workflow identifiers.                                                         |
+| `WILLOW_TEMP_DIR`                | `/tmp/willow-workspaces`           | Parent directory for temporary security-scan workspaces; Compose sets this inside the container.                    |
+| `GITLAB_BASE_URL`                | `https://gitlab.com/api/v4`        | GitLab API root, including `/api/v4`.                                                                               |
+| `GITLAB_PRIVATE_TOKEN`           | _(empty)_                          | Token used for GitLab REST API requests.                                                                            |
+| `GITLAB_WEBHOOK_SECRET`          | _(empty)_                          | Optional legacy `X-Gitlab-Token` webhook secret.                                                                    |
+| `GITLAB_WEBHOOK_SIGNING_TOKEN`   | _(empty)_                          | Optional `whsec_...` key for signed GitLab webhooks.                                                                |
+| `GITLAB_BOT_USERNAME`            | _(empty)_                          | Exact GitLab bot/service-account username. Used to filter bot-authored events and recognize generated bot mentions. |
+| `OLLAMA_BASE_URL`                | `http://localhost:11434`           | Ollama endpoint. In Compose, the default is overridden to `http://host.docker.internal:11434`.                      |
+| `LLM_GATEWAY_URL`                | `https://llm-gateway.internal/v1`  | Base URL for the configured OpenAI-compatible provider.                                                             |
+| `LLM_GATEWAY_API_KEY`            | _(empty)_                          | API key for that provider, if required.                                                                             |
+| `JIRA_ENABLED`                   | `false`                            | Enables optional Jira lookups and MR linking.                                                                       |
+| `JIRA_BASE_URL`                  | _(empty)_                          | Jira instance URL.                                                                                                  |
+| `JIRA_USERNAME`                  | _(empty)_                          | Jira account username/email for API authentication.                                                                 |
+| `JIRA_API_TOKEN`                 | _(empty)_                          | Jira API token.                                                                                                     |
+| `JIRA_ACCEPTANCE_CRITERIA_FIELD` | `customfield_10000`                | Jira field ID used to read acceptance criteria.                                                                     |
+| `JIRA_WEBHOOK_SECRET`            | _(empty)_                          | Reserved configuration; no Jira webhook endpoint is currently exposed.                                              |
+| `SEMGREP_BIN`                    | `semgrep`                          | Executable path/name for Semgrep.                                                                                   |
+| `GITLEAKS_BIN`                   | `gitleaks`                         | Executable path/name for Gitleaks.                                                                                  |
+| `TRIVY_BIN`                      | `trivy`                            | Executable path/name for Trivy.                                                                                     |
+| `OTLP_METRICS_ENABLED`           | `false`                            | Enables OpenTelemetry Protocol (OTLP) metrics export.                                                               |
+| `OTLP_METRICS_URL`               | `http://localhost:4318/v1/metrics` | OTLP metrics endpoint.                                                                                              |
+| `OTLP_TRACING_ENABLED`           | `true`                             | Enables OpenTelemetry trace export for atomic runs and model/tool calls.                                            |
+| `OTLP_TRACING_ENDPOINT`          | `http://localhost:4317`            | OTLP gRPC endpoint for run, model, and tool traces.                                                                 |
 
 The four `OTLP_*` variables are optional overrides: their defaults live only in
 `application.yml`, so they are intentionally not listed in `.env.example`.
@@ -226,23 +226,43 @@ overridden there with `willow.scanners.semgrep-bin`, `gitleaks-bin`, and
 Edit [`src/main/resources/application.yml`](src/main/resources/application.yml)
 for non-secret application settings. Important settings include:
 
-- `willow.fixer.max-context-files` — maximum repository files fetched to
-  contextualize an issue fix (default `8`; set to `0` to disable those file
-  lookups).
+- `willow.fixer.*` — issue fixing plans first (a cheap model lists the files to
+  change and may ask to read more of the repository), then generates one file or
+  module at a time as edit blocks. `max-context-files` (default `8`; `0` turns
+  off name-based lookups) files named in the issue are shown to the planner up
+  front; `max-files-per-fix` (default `10`) is the largest plan Willow will
+  attempt, bigger ones get a comment asking for the issue to be split and the
+  `needs-split` label; `max-planning-rounds`, `max-file-requests-per-round`,
+  `max-tree-paths`, `max-prompt-file-chars`, `step-attempts`,
+  `planning-budget-share`, `step-max-output-tokens` and `max-related-files` (files for
+  types the issue and the read files use, such as an enum, shown read-only;
+  default `6`, `0` turns it off) tune the rest (see
+  `application.yml`).
 - `willow.budgets.default-max-tokens-per-job` and
   `willow.budgets.default-max-cost-eur-per-job` — per-run LLM budgets (defaults
   `32000` tokens and `0.25` EUR).
 - `willow.budgets.default-max-duration-per-job` — maximum elapsed time for one
   run (default `5m`); the dispatcher interrupts work at the deadline.
+- `willow.budgets.<use-case>.max-tokens-per-job`, `max-cost-eur-per-job` and
+  `max-duration-per-job` — override those defaults for one use case, named like
+  `issue-fix` or `mr-review`. Issue fixes make several model calls, so
+  `application.yml` gives them `120000` tokens, `1.00` EUR and `15m`.
 - `willow.observability.otlp.endpoint` — OTLP gRPC collector endpoint; also
   configurable through `OTLP_TRACING_ENDPOINT`.
 - `willow.budgets.max-pipeline-fix-attempts` — maximum automatic pipeline-fix
   attempts per MR (default `2`).
 - `willow.models.providers` and `willow.models.routing` — provider types,
   endpoint/API key references, model names, and EUR input/output token rates.
-  The checked-in routes use Ollama and `qwen2.5-coder:3b`; change each route's
+  The checked-in routes (including `fix-planning`, which plans issue fixes) use
+  Ollama and `qwen2.5-coder:3b`; change each route's
   provider/model and rates to use a different model. Configure a route's
   `costEurPer1kIn` and `costEurPer1kOut` values in EUR per 1,000 tokens.
+  For reasoning models on an OpenAI-compatible gateway, set `reasoningEffort`
+  (`none`, `minimal`, `low`, `medium` or `high`) on the route: hidden reasoning
+  uses the same output limit as the answer, so a high effort can leave no room
+  for the JSON reply. If the gateway ignores that setting, give the route a
+  `reasoningTokenAllowance` (extra output tokens on top of the answer limit);
+  the run budget still caps the total.
 
 Never put production credentials directly in `application.yml`. The
 OpenAI-compatible provider is configured in the file but is not selected by the
@@ -271,15 +291,15 @@ comment fixes. Both files are cached in memory for five minutes. See
 
 ## HTTP endpoints and operations
 
-| Endpoint | Purpose |
-| --- | --- |
-| `POST /api/webhooks/gitlab` | Authenticated GitLab webhook intake. Returns `202` for accepted work, `200` for ignored work, `400` for invalid payloads, and `401` for failed authentication. |
-| `GET /dashboard` | Overview of what the service did (MRs reviewed, issues triaged, fixes), recently handled items, and KPIs; supports optional `projectId` and `weeks` query parameters. |
-| `GET /dashboard/item` | One MR, issue or pipeline (`projectId`, `type=mr\|issue\|pipeline`, `iid`): cost, every run and its steps, and a link to GitLab. |
-| `GET /dashboard/tasks` | All tasks, searchable by `project` (ID or part of the path), `issue` and `mr` number. |
-| `GET /api/metrics/summary` | JSON metrics summary; supports optional `projectId` and `weeks` (default `4`). |
-| `GET /actuator/health` | Health endpoint used by the Docker health check. |
-| `GET /actuator/prometheus` | Prometheus metrics endpoint. |
+| Endpoint                    | Purpose                                                                                                                                                               |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/webhooks/gitlab` | Authenticated GitLab webhook intake. Returns `202` for accepted work, `200` for ignored work, `400` for invalid payloads, and `401` for failed authentication.        |
+| `GET /dashboard`            | Overview of what the service did (MRs reviewed, issues triaged, fixes), recently handled items, and KPIs; supports optional `projectId` and `weeks` query parameters. |
+| `GET /dashboard/item`       | One MR, issue or pipeline (`projectId`, `type=mr\|issue\|pipeline`, `iid`): cost, every run and its steps, and a link to GitLab.                                      |
+| `GET /dashboard/tasks`      | All tasks, searchable by `project` (ID or part of the path), `issue` and `mr` number.                                                                                 |
+| `GET /api/metrics/summary`  | JSON metrics summary; supports optional `projectId` and `weeks` (default `4`).                                                                                        |
+| `GET /actuator/health`      | Health endpoint used by the Docker health check.                                                                                                                      |
+| `GET /actuator/prometheus`  | Prometheus metrics endpoint.                                                                                                                                          |
 
 The dashboard and exposed actuator endpoints do not add application-level user
 authentication. Restrict access with network policy or an authenticated reverse

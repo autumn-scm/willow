@@ -322,6 +322,49 @@ public class GitLabAdapter implements ScmPort {
     }
 
     @Override
+    public List<String> listRepositoryFiles(String projectId, String ref, int maxPaths) {
+        List<String> paths = new ArrayList<>();
+        if (maxPaths <= 0) {
+            return paths;
+        }
+        int page = 1;
+        while (paths.size() < maxPaths) {
+            ResponseEntity<String> response = restClient.get()
+                    .uri(endpoint("/projects/" + encodeProject(projectId)
+                            + "/repository/tree?recursive=true&per_page=100&page=" + page
+                            + "&ref=" + URLEncoder.encode(ref, StandardCharsets.UTF_8).replace("+", "%20")))
+                    .retrieve()
+                    .toEntity(String.class);
+            JsonNode array;
+            try {
+                array = objectMapper.readTree(response.getBody() == null ? "[]" : response.getBody());
+            } catch (Exception exception) {
+                throw new IllegalStateException("Invalid GitLab repository tree response", exception);
+            }
+            if (array.isArray()) {
+                for (JsonNode entry : array) {
+                    if ("blob".equals(entry.path("type").asText()) && paths.size() < maxPaths) {
+                        String path = text(entry, "path");
+                        if (path != null) {
+                            paths.add(path);
+                        }
+                    }
+                }
+            }
+            String nextPage = response.getHeaders().getFirst("X-Next-Page");
+            if (nextPage == null || nextPage.isBlank()) {
+                break;
+            }
+            try {
+                page = Integer.parseInt(nextPage);
+            } catch (NumberFormatException exception) {
+                throw new IllegalStateException("GitLab returned an invalid repository tree page", exception);
+            }
+        }
+        return paths;
+    }
+
+    @Override
     public String getDefaultBranch(String projectId) {
         JsonNode n = getJson("/projects/" + encodeProject(projectId));
         return text(n, "default_branch");

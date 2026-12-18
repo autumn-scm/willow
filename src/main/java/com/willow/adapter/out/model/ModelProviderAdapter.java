@@ -4,5 +4,5 @@ import com.willow.domain.port.out.PromptRequest;
 
 interface ModelProviderAdapter {
 
-    ProviderModelResponse complete(PromptRequest request, String modelName);
+    ProviderModelResponse complete(PromptRequest request, ModelRoutingProperties.Route route);
 }

@@ -45,6 +45,12 @@ public interface ScmPort {
 
     String getDefaultBranch(String projectId);
 
+    /**
+     * Lists up to {@code maxPaths} file paths (not directories) in the repository at {@code ref},
+     * in the forge's order. The list may be incomplete for large repositories.
+     */
+    List<String> listRepositoryFiles(String projectId, String ref, int maxPaths);
+
     void createBranch(String projectId, String branchName, String sourceRef);
 
     String commitChanges(String projectId, String branchName, String commitMessage, List<FileChange> changes);

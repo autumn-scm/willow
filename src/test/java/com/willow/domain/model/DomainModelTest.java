@@ -92,6 +92,40 @@ class DomainModelTest {
     }
 
     @Test
+    void budgetSliceLimitsOneStepWithoutLoweringTheRunLimits() {
+        RunBudgetContext context = new RunBudgetContext(10_000, 1.0);
+
+        try (RunBudgetContext.Slice _ = context.openSlice("fix step 1 of 2", 1_000, 0.1)) {
+            assertThat(context.remainingTokens()).isEqualTo(1_000);
+            context.recordUsage("model", 600, 300, 0.05);
+            assertThat(context.remainingTokens()).isEqualTo(100);
+            context.assertWithinBudget();
+            context.recordUsage("model", 100, 0, 0.0);
+            assertThatThrownBy(context::assertWithinBudget)
+                    .isInstanceOf(BudgetExceededException.class)
+                    .hasMessageContaining("fix step 1 of 2");
+        }
+
+        assertThat(context.remainingTokens()).isEqualTo(9_000);
+        context.assertWithinBudget();
+        assertThat(context.remainingCostEur()).isEqualTo(0.95);
+    }
+
+    @Test
+    void budgetSliceStopsOnCostAndRefusesNesting() {
+        RunBudgetContext context = new RunBudgetContext(10_000, 1.0);
+
+        try (RunBudgetContext.Slice _ = context.openSlice("planning", 5_000, 0.01)) {
+            assertThatThrownBy(() -> context.openSlice("other", 1, 1.0))
+                    .isInstanceOf(IllegalStateException.class);
+            context.recordUsage("model", 10, 10, 0.02);
+            assertThatThrownBy(context::assertWithinBudget)
+                    .isInstanceOf(BudgetExceededException.class)
+                    .hasMessageContaining("EUR budget exceeded for planning");
+        }
+    }
+
+    @Test
     void runBudgetContextEnforcesElapsedTime() throws InterruptedException {
         RunBudgetContext context = new RunBudgetContext(1000, 0.25, Duration.ofMillis(1));
         Thread.sleep(10);

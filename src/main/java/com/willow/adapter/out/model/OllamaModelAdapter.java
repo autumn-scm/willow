@@ -32,10 +32,10 @@ final class OllamaModelAdapter implements ModelProviderAdapter {
     }
 
     @Override
-    public ProviderModelResponse complete(PromptRequest request, String modelName) {
+    public ProviderModelResponse complete(PromptRequest request, ModelRoutingProperties.Route route) {
         long started = System.nanoTime();
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("model", modelName);
+        body.put("model", route.model());
         body.put("messages", List.of(
                 Map.of("role", "system", "content", request.systemPrompt()),
                 Map.of("role", "user", "content", request.userPrompt())));
@@ -57,8 +57,9 @@ final class OllamaModelAdapter implements ModelProviderAdapter {
             String content = response.path("message").path("content").asText("");
             int inputTokens = requiredTokenCount(response, "prompt_eval_count");
             int outputTokens = requiredTokenCount(response, "eval_count");
+            String finishReason = response.path("done_reason").asText("").toLowerCase(java.util.Locale.ROOT);
             long latency = (System.nanoTime() - started) / 1_000_000;
-            return new ProviderModelResponse(content, inputTokens, outputTokens, latency);
+            return new ProviderModelResponse(content, inputTokens, outputTokens, 0, finishReason, latency);
         } catch (Exception e) {
             throw new IllegalStateException("Invalid Ollama model response", e);
         }

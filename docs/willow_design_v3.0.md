@@ -39,7 +39,7 @@ While the broader Autumn SCM concept includes Rust-based workspace isolation (_F
 
 1. **Strict Agnosticism:** Core domain logic must never import GitLab, Jira, or proprietary AI vendor SDKs (no Anthropic SDK, no OpenAI Java SDK). All external integrations sit behind hexagonal ports (`ScmPort`, `TrackerPort`, `ModelPort`).
 2. **Cheapest-First Execution:** Never call an LLM when deterministic Java logic, regex/AST parsing, or `.autumn/rules.yaml` rules can decide. Use small/cheap or local models (Ollama) for classification/summarization, and reserve stronger models only for complex code fixes or high-risk MRs.
-3. **Strict Cost Control (EUR):** Every LLM call must record prompt tokens, completion tokens, latency, and **EUR (`€`)** cost calculated directly from the route's EUR token rates (`costEurPer1kIn`, `costEurPer1kOut`). Each atomic run enforces a hard token and EUR cost ceiling (`maxCostEurPerJob`).
+3. **Strict Cost Control (EUR):** Every LLM call must record prompt tokens, completion tokens, latency, and **EUR (`€`)** cost calculated directly from the route's EUR token rates (`costEurPer1kIn`, `costEurPer1kOut`). Hidden reasoning tokens are billed as output: when a gateway counts them only in `total_tokens`, the difference is added to the output tokens. The call log records the finish reason; a JSON answer cut off at the output limit is rejected with that reason instead of being parsed. Each atomic run enforces a hard token and EUR cost ceiling (`maxCostEurPerJob`).
 4. **Enterprise Security & Privacy:** Secrets (API keys, passwords, tokens) and PII (emails, internal employee IDs, internal IPs) must be redacted _before_ leaving Willow's boundary. All external text (issues, MR descriptions, review comments, CI logs) is untrusted and must be isolated against prompt injection.
 5. **Human-in-the-Loop:** The bot **never** merges an MR automatically and **never** trains custom models.
 
@@ -111,6 +111,8 @@ Enforce strict package boundaries (verify with ArchUnit tests):
 
 ## 3. Technology Stack & Build Configuration
 
+> **Runtime image:** the container runs on a JDK (`eclipse-temurin:25-jdk`), not a JRE, because generated Java is syntax-checked with the JDK compiler's parser. On a JRE the check is skipped and a warning is logged once.
+
 - **Java Runtime:** Java 25 (LTS) — Virtual Threads enabled (`spring.threads.virtual.enabled=true`).
 - **Framework:** Spring Boot 4.2.x (Spring Web, Spring JDBC `JdbcClient`, Spring Validation, Spring Actuator, Thymeleaf + HTMX for lightweight dashboard).
 - **Embedded Storage:** **SQLite** (`org.xerial:sqlite-jdbc`) stored on a persistent Docker volume (`/data/willow.db`) with `PRAGMA journal_mode=WAL;` and `PRAGMA busy_timeout=5000;`.
@@ -140,6 +142,17 @@ spring:
 willow:
     identity:
         name: ${WILLOW_BOT_NAME:Willow}
+    fixer: # UC2 issue fixing; see section 9
+        max-context-files: 8 # files named in the issue that the planner sees up front
+        max-files-per-fix: 10 # a plan touching more files is sent back with a request to split the issue
+        max-planning-rounds: 3 # planner model calls, including rounds where it asks to read more files
+        max-file-requests-per-round: 6
+        max-tree-paths: 400 # repository paths listed to the planner, best keyword matches first
+        max-prompt-file-chars: 30000 # longer files are cut in the prompt only, never in the commit
+        step-attempts: 2 # tries per generation step; a retry tells the model what was wrong
+        planning-budget-share: 0.25 # share of the run's tokens and EUR that planning may use
+        step-max-output-tokens: 8000
+        max-related-files: 6 # files declaring types the issue and the read files use (enums, DTOs), shown read-only; 0 = off
     security:
         gitlab-webhook-secret: ${GITLAB_WEBHOOK_SECRET}
         jira-webhook-secret: ${JIRA_WEBHOOK_SECRET:}
@@ -152,6 +165,14 @@ willow:
         default-max-cost-eur-per-job: 0.25
         default-max-duration-per-job: 5m
         max-pipeline-fix-attempts: 2
+        # The values above are the defaults for every run. A use case can override any of the three limits
+        # with willow.budgets.<use-case>.max-tokens-per-job / max-cost-eur-per-job / max-duration-per-job,
+        # where <use-case> is the lower-case, hyphenated UseCaseType (issue-fix, mr-review, ...).
+        # Issue fixes plan and then generate one file or module at a time, so they get a larger budget:
+        issue-fix:
+            max-tokens-per-job: 120000
+            max-cost-eur-per-job: 1.00
+            max-duration-per-job: 15m
     observability:
         otlp:
             enabled: ${OTLP_TRACING_ENABLED:true}
@@ -196,6 +217,13 @@ willow:
                     costEurPer1kIn: 0.0,
                     costEurPer1kOut: 0.0,
                 }
+            fix-planning: # UC2: decides which files an issue fix touches; cheap model, no code written
+                {
+                    provider: local-ollama,
+                    model: "qwen2.5-coder:7b",
+                    costEurPer1kIn: 0.0,
+                    costEurPer1kOut: 0.0,
+                }
             review-standard:
                 {
                     provider: corporate-gateway,
@@ -209,6 +237,12 @@ willow:
                     model: "strong-coding-model",
                     costEurPer1kIn: 0.0028,
                     costEurPer1kOut: 0.0138,
+                    # Optional, OpenAI-compatible providers only: none | minimal | low | medium | high.
+                    # Reasoning models spend hidden tokens from the same output limit; keep it low for fixes.
+                    reasoningEffort: low,
+                    # Optional: extra output tokens on top of the answer limit, for hidden reasoning. Some gateways
+                    # ignore reasoningEffort, and reasoning then eats the whole limit before the JSON starts.
+                    reasoningTokenAllowance: 16000,
                 }
     scanners:
         semgrep-bin: ${SEMGREP_BIN:semgrep}
@@ -314,6 +348,7 @@ public interface ScmPort {
 
     Optional<String> getFileContent(String projectId, String filePath, String ref);
     String getDefaultBranch(String projectId);
+    List<String> listRepositoryFiles(String projectId, String ref, int maxPaths); // file paths only; may be incomplete
     void createBranch(String projectId, String branchName, String sourceRef);
     String commitChanges(String projectId, String branchName, String commitMessage, List<FileChange> changes);
     MergeRequestDetails createMergeRequest(String projectId, String sourceBranch, String targetBranch,
@@ -394,14 +429,6 @@ enabled_use_cases:
     pipeline_fix: true
     security_check: true
 
-budgets:
-    max_cost_eur_per_job: 0.25
-
-models:
-    triage: "local-ollama"
-    mr_review: "review-standard"
-    fixing: "fixing"
-
 triage:
     default_team_label: "team::unassigned"
     acceptance_criteria_heading: "## Acceptance Criteria"
@@ -450,10 +477,9 @@ conventions:
           reason: "Use java.time (Instant, LocalDate, ZonedDateTime) per Colruyt Java standards."
         - pattern: "org.springframework.beans.factory.annotation.Autowired"
           reason: "Use constructor injection instead of field @Autowired."
-    forbidden_licenses:
-        - "GPL-3.0"
-        - "AGPL-3.0"
 ```
+
+Run budgets and model routing are service-wide settings in `application.yml` (section 3.1), not repository rules, so `.autumn/rules.yaml` has no `budgets` or `models` section. Willow rejects a `rules.yaml` that contains keys it does not know, so only the keys above may appear.
 
 ### 6.2 `AGENTS.md` Usage
 
@@ -548,6 +574,7 @@ Every prompt constructed by `PromptPipeline` **must** pass through `GuardrailsSe
 - **Atomic Execution & Budget Guard (`RunBudgetContext`):**
 - Scoped via Java 25 `ScopedValue<RunBudgetContext>` for the duration of the run.
 - Before every model call, checks token, EUR, and elapsed-time budgets; outbound tool-port calls check elapsed time before and after execution. Model output tokens are capped to the remaining per-run token allowance, and returned token usage is checked immediately.
+- Run limits come from `willow.budgets.default-*` unless the use case has its own `willow.budgets.<use-case>.max-*-per-job` values (section 3.1); `ISSUE_FIX` has a larger one because it makes several model calls. Within a run, `RunBudgetContext.openSlice(...)` gives a step its own token and EUR allowance, so one step cannot use up the others'; exceeding a slice raises `BudgetExceededException` like any other budget.
 - Each run has a configurable `default-max-duration-per-job` deadline (default `5m`). The dispatcher bounds target-lock waiting by the remaining time and interrupts the worker at the deadline. Exceeding any budget throws `BudgetExceededException`, terminates the run, and records `BUDGET_EXCEEDED` in `kpi_logs`.
 - At the end of the `try / catch / finally` block, writes one summary row into SQLite `kpi_logs` (`status`, `tokens_input`, `tokens_output`, `cost_eur`, `duration_ms`, `decision_summary`). If the container crashes mid-flight, nothing is left in a half-baked state; the user can re-trigger via the configured bot mention or webhook retry.
 
@@ -577,19 +604,21 @@ Instead of storing review/security state in a local database, the bot embeds inv
 ### UC2: Issue Fixing (`FixerService.fixIssue`)
 
 1. **Pre-condition:** Issue has label `<bot-slug>::ready` and is not closed. (Check via GitLab API that no open `<bot-slug>/issue-<iid>-*` MR already exists to stay idempotent.)
-2. **Gather Context:** Fetch issue details, acceptance criteria, `AGENTS.md`, and up to `willow.fixer.max-context-files` relevant repository files (default 8, configured in `application.yml`) via `ScmPort.getFileContent` based on file paths/class names mentioned in the issue or acceptance criteria.
-3. **Generate Patch:** Call `ModelPort` (`fixing` route) instructing it to output a JSON payload of `FileChange` objects (`filePath`, `action`, `content`) + `commitMessage` + `mrSummary`.
-4. **Static & Guardrail Validation:**
+2. **Gather Context:** Fetch issue details, acceptance criteria, `AGENTS.md`, and up to `willow.fixer.max-context-files` relevant repository files (default 8, configured in `application.yml`) via `ScmPort.getFileContent` based on file paths/class names mentioned in the issue or acceptance criteria. These files seed the plan; they are not the only files the fix may touch. Willow also looks for the types they and the issue use: a capitalised word that is the name of exactly one source file in the repository (`ShipmentStatus` for `ShipmentStatus.java`) is loaded as a related, read-only file, one level deep and up to `max-related-files` files. The planner sees them, and each generation step sees those whose type its files or the plan mention, so the model works from the real enum constants and fields instead of guessing.
+3. **Plan (cheap model, `fix-planning` route):** The planner sees the issue, a list of repository paths (`ScmPort.listRepositoryFiles`, minus `review.excluded_paths`, ranked by keyword overlap with the issue and cut to `max-tree-paths`) and the seed files. It returns JSON `{ summary, commitMessage, requestFiles, files: [{ path, action, module, instructions }] }`; no code is written. Instead of a plan it may return `requestFiles`: paths from the list that it wants to read. Willow fetches them (at most `max-file-requests-per-round` per round, listed paths only, unreadable ones reported back) and asks again, up to `max-planning-rounds` calls in total; the last round must produce a plan. Planning runs in a budget slice of `planning-budget-share` of the run. A plan with an unsafe, duplicated or excluded path is rejected. A plan that creates a file that already exists, or updates or deletes one that does not, is sent back to the planner with that exact mismatch (and the text of the files that do exist) for one more round; it counts against `max-planning-rounds`, and the run fails only if the last round is still wrong.
+4. **Split instead of attempt:** If the plan lists more than `max-files-per-fix` files (default 10), Willow stops without a branch or MR (`SKIPPED`). It comments on the issue with the planned files grouped by module, asking for the issue to be split into smaller ones, and replaces `<bot-slug>::ready` with `<bot-slug>::needs-split`; a human adds `ready` again to each smaller issue.
+5. **Generate One Step at a Time (`fixing` route):** The plan's files are grouped by `module` (a file without one is its own step). Each step is one model call with the issue, the plan, the current text of that step's files and a short digest of what earlier steps produced. Each step runs in a budget slice: the run's remaining tokens and EUR divided by the steps left. The model returns edit blocks, not whole files: `UPDATE` carries `edits: [{ search, replace }]`, applied by `EditBlockApplier` (pure Java) in order, each `search` having to match the current file exactly once. If the exact text is not found, it is matched line by line ignoring indentation and trailing whitespace (still exactly once, with the replacement re-indented to the file); if that fails too, the error names the first search line that differs from the file and what the file has there, so the retry can correct it; `CREATE` carries the full `content`; `DELETE` carries nothing. A step must account for every file assigned to it: a file that already does what the plan needs is listed under `unchanged: [{ filePath, reason }]` instead of being given an invented edit, and an edit that leaves a file as it was is answered with that option. On a step's last attempt, a file whose edits still change nothing is treated the same way, with the reason "the proposed edits did not change the file", so one stuck file does not cost the whole fix. Unchanged files are left out of the commit and listed with their reason under "Left unchanged" in the MR description, which otherwise lists only the files actually committed. If no file ends up changed, the run fails and nothing is published. Every created or edited `.java` file is also parsed with the JDK compiler's parser (`JavaSyntaxChecker`: syntax only, no classpath, so type errors are left to CI); a file that no longer parses, such as a method body left without its signature, is refused unless it was already broken before the change. Output that cannot be applied, that does not parse, or that touches a file outside the step or with a different action than planned, is sent back once (`step-attempts`) with the reason; if it fails again the run fails before any branch exists. (UC4 and UC5 accept the same edit blocks.)
+6. **Static & Guardrail Validation:** On the combined result:
 
 - Verify none of the changed files touch `excluded_paths`.
 - Verify new code does not violate `conventions.forbidden_imports` (pure Java regex/AST check).
-- Scan generated content with `GuardrailsService` to ensure no secrets were hallucinated/embedded.
+- Scan generated content and the plan text with `GuardrailsService` to ensure no secrets were hallucinated/embedded.
 
-5. **Publish MR:**
+7. **Publish MR:**
 
 - Create branch `<bot-slug>/issue-<iid>-<short-timestamp>` from default branch.
-- Commit changes via `ScmPort.commitChanges(...)`.
-- Open MR via `ScmPort.createMergeRequest(...)` with `"Closes #<iid>"` and label `<bot-slug>::automated`.
+- Commit all changes in one commit via `ScmPort.commitChanges(...)`.
+- Open MR via `ScmPort.createMergeRequest(...)` titled with the plan summary's first line, with `"Closes #<iid>"`, the plan summary and the list of changed files in the description, and label `<bot-slug>::automated`.
 - Remove `<bot-slug>::ready` and add `<bot-slug>::in-review` on the issue.
 
 ### UC3: Merge Request Review & Summary (`ReviewService`)

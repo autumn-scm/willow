@@ -1,0 +1,227 @@
+package com.willow.domain.service;
+
+import com.willow.domain.model.EditBlock;
+import com.willow.domain.model.ModelOutputRejectedException;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Applies search/replace edit blocks to a file's current text. Pure Java, no model involved.
+ * Edits apply in order; each {@code search} must occur exactly once in the text as it stands after the
+ * previous edits, so a wrong or ambiguous edit is rejected rather than guessed at.
+ *
+ * <p>The search text is matched exactly first. If that finds nothing, it is matched line by line ignoring
+ * indentation and trailing whitespace, which is the usual way a model's copy of the text differs. A match this
+ * way must still be unique, and the replacement is re-indented to where the text really is. If nothing
+ * matches, the error names the first line of the search that differs from the file.
+ */
+public final class EditBlockApplier {
+
+    /** Message of the exception raised when edits leave the text as it was. */
+    public static final String NO_CHANGE_MESSAGE = "The edits do not change the file";
+    private static final int PREVIEW_LENGTH = 80;
+
+    private EditBlockApplier() {
+    }
+
+    public static String apply(String original, List<EditBlock> edits) {
+        if (original == null) {
+            throw new EditApplyException("There is no current file content to apply edits to");
+        }
+        if (edits == null || edits.isEmpty()) {
+            throw new EditApplyException("At least one edit is required");
+        }
+        boolean crlf = original.contains("\r\n");
+        String text = original;
+        int number = 0;
+        for (EditBlock edit : edits) {
+            number++;
+            String search = crlf ? toCrlf(edit.search()) : edit.search();
+            String replace = crlf ? toCrlf(edit.replace()) : edit.replace();
+            int first = text.indexOf(search);
+            if (first < 0) {
+                text = applyIgnoringIndentation(text, edit, number, crlf);
+            } else if (text.indexOf(search, first + 1) >= 0) {
+                throw ambiguous(number, edit.search());
+            } else {
+                text = text.substring(0, first) + replace + text.substring(first + search.length());
+            }
+        }
+        if (text.equals(original)) {
+            throw new NoChangeException();
+        }
+        return text;
+    }
+
+    private static String applyIgnoringIndentation(String text, EditBlock edit, int number, boolean crlf) {
+        Lines file = Lines.of(text);
+        List<String> wanted = searchLines(edit.search());
+        if (wanted.isEmpty() || wanted.stream().allMatch(line -> line.strip().isEmpty())) {
+            throw notFound(number, edit.search());
+        }
+        List<Integer> matches = new ArrayList<>();
+        for (int start = 0; start + wanted.size() <= file.count(); start++) {
+            boolean same = true;
+            for (int offset = 0; offset < wanted.size() && same; offset++) {
+                same = file.line(start + offset).strip().equals(wanted.get(offset).strip());
+            }
+            if (same) {
+                matches.add(start);
+            }
+        }
+        if (matches.size() > 1) {
+            throw ambiguous(number, edit.search());
+        }
+        if (matches.isEmpty()) {
+            throw new EditApplyException(divergence(number, edit.search(), file, wanted));
+        }
+        int start = matches.getFirst();
+        int last = start + wanted.size() - 1;
+        String replacement = reindent(edit.replace(), indentation(wanted.getFirst()), indentation(file.line(start)));
+        if (edit.search().endsWith("\n") && replacement.endsWith("\n")) {
+            replacement = replacement.substring(0, replacement.length() - (replacement.endsWith("\r\n") ? 2 : 1));
+        }
+        if (crlf) {
+            replacement = toCrlf(replacement);
+        }
+        return text.substring(0, file.start(start)) + replacement + text.substring(file.end(last));
+    }
+
+    /** The search split into lines; a final line break does not add an empty line. */
+    private static List<String> searchLines(String search) {
+        List<String> lines = new ArrayList<>(List.of(search.split("\r?\n", -1)));
+        if (search.endsWith("\n")) {
+            lines.removeLast();
+        }
+        return lines;
+    }
+
+    /** Moves every line that starts with the search's indentation to the file's indentation. */
+    private static String reindent(String replace, String searchIndent, String fileIndent) {
+        if (searchIndent.equals(fileIndent)) {
+            return replace;
+        }
+        String[] lines = replace.split("\n", -1);
+        for (int index = 0; index < lines.length; index++) {
+            if (!lines[index].strip().isEmpty() && lines[index].startsWith(searchIndent)) {
+                lines[index] = fileIndent + lines[index].substring(searchIndent.length());
+            }
+        }
+        return String.join("\n", lines);
+    }
+
+    private static String indentation(String line) {
+        int end = 0;
+        while (end < line.length() && (line.charAt(end) == ' ' || line.charAt(end) == '\t')) {
+            end++;
+        }
+        return line.substring(0, end);
+    }
+
+    /** Names the first search line that differs from the file, at the place where the search matches furthest. */
+    private static String divergence(int number, String search, Lines file, List<String> wanted) {
+        String firstWanted = wanted.getFirst().strip();
+        int bestStart = -1;
+        int bestLength = 0;
+        for (int start = 0; start < file.count(); start++) {
+            if (!file.line(start).strip().equals(firstWanted)) {
+                continue;
+            }
+            int length = 1;
+            while (length < wanted.size() && start + length < file.count()
+                    && file.line(start + length).strip().equals(wanted.get(length).strip())) {
+                length++;
+            }
+            if (length > bestLength) {
+                bestLength = length;
+                bestStart = start;
+            }
+        }
+        if (bestStart < 0) {
+            return notFound(number, search).getMessage();
+        }
+        int differing = bestStart + bestLength;
+        String actual = differing < file.count() ? "\"" + preview(file.line(differing)) + "\"" : "the end of the file";
+        return "Edit " + number + ": the search text was not found. Its first " + bestLength + " line(s) match the "
+                + "file from line " + (bestStart + 1) + ", but search line " + (bestLength + 1) + " (\""
+                + preview(wanted.get(bestLength)) + "\") differs from file line " + (differing + 1) + " ("
+                + actual + "). Copy the text exactly from the current file.";
+    }
+
+    private static EditApplyException notFound(int number, String search) {
+        return new EditApplyException("Edit " + number + ": the search text was not found in the file "
+                + "(starts with \"" + preview(search) + "\"). Copy it exactly from the current file.");
+    }
+
+    private static EditApplyException ambiguous(int number, String search) {
+        return new EditApplyException("Edit " + number + ": the search text matches more than one place "
+                + "(starts with \"" + preview(search) + "\"). Include more surrounding lines "
+                + "so that it is unique.");
+    }
+
+    private static String toCrlf(String value) {
+        return value.replace("\r\n", "\n").replace("\n", "\r\n");
+    }
+
+    private static String preview(String value) {
+        String firstLine = value.lines().findFirst().orElse("").strip();
+        return firstLine.length() > PREVIEW_LENGTH ? firstLine.substring(0, PREVIEW_LENGTH) + "..." : firstLine;
+    }
+
+    /** A text cut into lines, remembering where each line starts and ends (without its line break). */
+    private record Lines(String text, int[] starts, int[] ends) {
+
+        static Lines of(String text) {
+            List<int[]> bounds = new ArrayList<>();
+            int start = 0;
+            for (int index = 0; index < text.length(); index++) {
+                if (text.charAt(index) == '\n') {
+                    int end = index > start && text.charAt(index - 1) == '\r' ? index - 1 : index;
+                    bounds.add(new int[] {start, end});
+                    start = index + 1;
+                }
+            }
+            if (start < text.length()) {
+                bounds.add(new int[] {start, text.length()});
+            }
+            int[] starts = new int[bounds.size()];
+            int[] ends = new int[bounds.size()];
+            for (int index = 0; index < bounds.size(); index++) {
+                starts[index] = bounds.get(index)[0];
+                ends[index] = bounds.get(index)[1];
+            }
+            return new Lines(text, starts, ends);
+        }
+
+        int count() {
+            return starts.length;
+        }
+
+        String line(int index) {
+            return text.substring(starts[index], ends[index]);
+        }
+
+        int start(int index) {
+            return starts[index];
+        }
+
+        int end(int index) {
+            return ends[index];
+        }
+    }
+
+    /** A model-proposed edit that cannot be applied safely. */
+    public static class EditApplyException extends ModelOutputRejectedException {
+        public EditApplyException(String message) {
+            super(message);
+        }
+    }
+
+    /** The edits are valid but leave the file as it was. */
+    public static final class NoChangeException extends EditApplyException {
+        public NoChangeException() {
+            super(NO_CHANGE_MESSAGE);
+        }
+    }
+}

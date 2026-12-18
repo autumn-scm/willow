@@ -32,9 +32,28 @@ public record ModelRoutingProperties(
             String provider,
             String model,
             double costEurPer1kIn,
-            double costEurPer1kOut
+            double costEurPer1kOut,
+            String reasoningEffort,
+            Integer reasoningTokenAllowance
     ) {
+
+        private static final java.util.Set<String> REASONING_EFFORTS =
+                java.util.Set.of("none", "minimal", "low", "medium", "high");
+
         public Route {
+            if (reasoningTokenAllowance == null) {
+                reasoningTokenAllowance = 0;
+            }
+            if (reasoningTokenAllowance < 0 || reasoningTokenAllowance > 200_000) {
+                throw new IllegalArgumentException("Model route reasoningTokenAllowance must be 0 to 200000");
+            }
+            reasoningEffort = reasoningEffort == null || reasoningEffort.isBlank()
+                    ? null
+                    : reasoningEffort.strip().toLowerCase(java.util.Locale.ROOT);
+            if (reasoningEffort != null && !REASONING_EFFORTS.contains(reasoningEffort)) {
+                throw new IllegalArgumentException("Model route reasoningEffort must be one of "
+                        + REASONING_EFFORTS + ", not '" + reasoningEffort + "'");
+            }
             if (provider == null || provider.isBlank()) {
                 throw new IllegalArgumentException("Model route provider must not be blank");
             }

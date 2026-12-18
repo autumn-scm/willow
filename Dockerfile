@@ -8,7 +8,8 @@ RUN mvn -B -ntp dependency:go-offline
 COPY src ./src
 RUN mvn -B -ntp package -DskipTests
 
-FROM eclipse-temurin:25-jre
+# A JDK, not a JRE: generated Java is syntax-checked with the JDK compiler (see JavaSyntaxChecker).
+FROM eclipse-temurin:25-jdk
 
 ARG TARGETARCH
 ARG SEMGREP_VERSION=1.188.0

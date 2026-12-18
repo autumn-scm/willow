@@ -3,9 +3,11 @@ package com.willow.adapter.in.worker;
 import com.willow.application.service.WebhookTask;
 import com.willow.application.port.out.WebhookTaskDispatchPort;
 import com.willow.domain.model.BudgetExceededException;
+import com.willow.domain.model.ModelOutputRejectedException;
 import com.willow.domain.model.RunBudgetContext;
 import com.willow.domain.model.RunStatus;
 import com.willow.domain.model.RunStep;
+import com.willow.domain.model.UseCaseType;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
@@ -43,9 +45,8 @@ public class AtomicTaskDispatcher implements WebhookTaskDispatchPort {
 
     private final ExecutorService executor;
     private final JdbcClient jdbcClient;
-    private final int maxTokensPerJob;
-    private final double maxCostEurPerJob;
-    private final Duration maxDurationPerJob;
+    private final org.springframework.core.env.Environment environment;
+    private final Budget defaultBudget;
     private final ConcurrentHashMap<String, LockEntry> locks = new ConcurrentHashMap<>();
     private final MeterRegistry meterRegistry;
     private final Tracer tracer;
@@ -73,14 +74,38 @@ public class AtomicTaskDispatcher implements WebhookTaskDispatchPort {
         this.jdbcClient = jdbcClient;
         this.meterRegistry = meterRegistry;
         this.tracer = tracer;
-        this.maxTokensPerJob = environment.getProperty("willow.budgets.default-max-tokens-per-job", Integer.class, 32_000);
-        this.maxCostEurPerJob = environment.getProperty("willow.budgets.default-max-cost-eur-per-job", Double.class, 0.25);
-        this.maxDurationPerJob = environment.getProperty(
-                "willow.budgets.default-max-duration-per-job", Duration.class, Duration.ofMinutes(5));
-        if (maxTokensPerJob < 0 || !Double.isFinite(maxCostEurPerJob) || maxCostEurPerJob < 0.0
-                || maxDurationPerJob.isNegative() || maxDurationPerJob.isZero()) {
-            throw new IllegalArgumentException("Webhook run budgets must be finite and positive where applicable");
+        this.environment = environment;
+        this.defaultBudget = new Budget(
+                environment.getProperty("willow.budgets.default-max-tokens-per-job", Integer.class, 32_000),
+                environment.getProperty("willow.budgets.default-max-cost-eur-per-job", Double.class, 0.25),
+                environment.getProperty("willow.budgets.default-max-duration-per-job", Duration.class,
+                        Duration.ofMinutes(5)));
+        // Fail at startup, not on the first webhook, if any use case override is invalid.
+        for (UseCaseType useCase : UseCaseType.values()) {
+            budgetFor(useCase);
         }
+    }
+
+    /** Limits for one run. */
+    private record Budget(int maxTokens, double maxCostEur, Duration maxDuration) {
+        Budget {
+            if (maxTokens < 0 || !Double.isFinite(maxCostEur) || maxCostEur < 0.0
+                    || maxDuration.isNegative() || maxDuration.isZero()) {
+                throw new IllegalArgumentException("Webhook run budgets must be finite and positive where applicable");
+            }
+        }
+    }
+
+    /**
+     * The default budget, with any {@code willow.budgets.<use-case>.max-*-per-job} value replacing it.
+     * For example {@code willow.budgets.issue-fix.max-tokens-per-job} gives issue fixes a larger allowance.
+     */
+    private Budget budgetFor(UseCaseType useCase) {
+        String prefix = "willow.budgets." + useCase.name().toLowerCase(Locale.ROOT).replace('_', '-') + ".";
+        return new Budget(
+                environment.getProperty(prefix + "max-tokens-per-job", Integer.class, defaultBudget.maxTokens()),
+                environment.getProperty(prefix + "max-cost-eur-per-job", Double.class, defaultBudget.maxCostEur()),
+                environment.getProperty(prefix + "max-duration-per-job", Duration.class, defaultBudget.maxDuration()));
     }
 
     public AtomicTaskDispatcher(
@@ -104,7 +129,8 @@ public class AtomicTaskDispatcher implements WebhookTaskDispatchPort {
 
     private void execute(WebhookTask task, WebhookTaskDispatchPort.TaskExecution action) {
         long startedAt = System.nanoTime();
-        RunBudgetContext budget = new RunBudgetContext(maxTokensPerJob, maxCostEurPerJob, maxDurationPerJob);
+        Budget limits = budgetFor(task.useCase());
+        RunBudgetContext budget = new RunBudgetContext(limits.maxTokens(), limits.maxCostEur(), limits.maxDuration());
         RunStatus status = RunStatus.COMPLETED;
         String decisionSummary = "Atomic run completed";
         String budgetReason = null;
@@ -113,9 +139,9 @@ public class AtomicTaskDispatcher implements WebhookTaskDispatchPort {
         span.setAttribute("willow.project_id", task.projectId());
         span.setAttribute("willow.target_type", task.targetType());
         span.setAttribute("willow.target_iid", task.targetIid());
-        span.setAttribute("willow.budget.max_tokens", maxTokensPerJob);
-        span.setAttribute("willow.budget.max_cost_eur", maxCostEurPerJob);
-        span.setAttribute("willow.budget.max_duration_ms", maxDurationPerJob.toMillis());
+        span.setAttribute("willow.budget.max_tokens", limits.maxTokens());
+        span.setAttribute("willow.budget.max_cost_eur", limits.maxCostEur());
+        span.setAttribute("willow.budget.max_duration_ms", limits.maxDuration().toMillis());
         LockEntry lockEntry = acquireEntry(task.lockKey());
         ReentrantLock lock = lockEntry.lock;
         boolean lockAcquired = false;
@@ -224,6 +250,14 @@ public class AtomicTaskDispatcher implements WebhookTaskDispatchPort {
             LOGGER.warn("Webhook run exceeded its budget: useCase={}, projectId={}, target={}, reason={}",
                     task.useCase(), task.projectId(), task.targetIid(), reason);
             return new Failure(RunStatus.BUDGET_EXCEEDED, reason, reason);
+        }
+        if (error instanceof ModelOutputRejectedException) {
+            // Expected: a plan or generated change failed Willow's own checks and the reason was posted on the forge.
+            String reason = error.getMessage() == null ? "" : error.getMessage();
+            LOGGER.warn("Webhook run stopped, model output rejected: useCase={}, projectId={}, target={}, reason={}",
+                    task.useCase(), task.projectId(), task.targetIid(), reason);
+            return new Failure(RunStatus.FAILED, null, "Model output rejected: "
+                    + (reason.length() > 200 ? reason.substring(0, 200) : reason));
         }
         if (error instanceof InterruptedException) {
             LOGGER.error("Webhook run interrupted: useCase={}, projectId={}, target={}",

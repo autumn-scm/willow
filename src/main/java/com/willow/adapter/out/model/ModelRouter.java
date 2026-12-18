@@ -2,6 +2,7 @@ package com.willow.adapter.out.model;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.willow.domain.model.BudgetExceededException;
+import com.willow.domain.model.ModelOutputRejectedException;
 import com.willow.domain.model.RunBudgetContext;
 import com.willow.domain.model.UseCaseType;
 import com.willow.domain.port.out.ModelPort;
@@ -90,16 +91,23 @@ public class ModelRouter implements ModelPort {
                     ? RunBudgetContext.CURRENT.get()
                     : null;
             PromptRequest boundedRequest = request;
+            // Hidden reasoning is drawn from the same output limit as the answer, so reasoning models get extra
+            // room on top of what the answer itself may use. The run budget still caps the total.
+            int allowance = route.reasoningTokenAllowance();
             if (budget != null) {
                 budget.assertWithinBudget();
                 int remainingOutputTokens = (int) Math.min(Integer.MAX_VALUE, budget.remainingTokens());
                 boundedRequest = new PromptRequest(request.useCase(), request.systemPrompt(), request.userPrompt(),
-                        request.expectJson(), Math.min(request.maxOutputTokens(), remainingOutputTokens),
+                        request.expectJson(), Math.min(request.maxOutputTokens() + allowance, remainingOutputTokens),
+                        request.temperature(), request.modelRoute());
+            } else if (allowance > 0) {
+                boundedRequest = new PromptRequest(request.useCase(), request.systemPrompt(), request.userPrompt(),
+                        request.expectJson(), request.maxOutputTokens() + allowance,
                         request.temperature(), request.modelRoute());
             }
             LOGGER.info("Calling LLM: useCase={}, route={}, provider={}, model={}",
                     request.useCase(), routeName, route.provider(), route.model());
-            ProviderModelResponse response = provider.complete(boundedRequest, route.model());
+            ProviderModelResponse response = provider.complete(boundedRequest, route);
             double costEur = (response.inputTokens() / 1000.0 * route.costEurPer1kIn())
                     + (response.outputTokens() / 1000.0 * route.costEurPer1kOut());
             if (!Double.isFinite(costEur)) {
@@ -109,13 +117,24 @@ public class ModelRouter implements ModelPort {
             span.setAttribute("gen_ai.usage.output_tokens", response.outputTokens());
             span.setAttribute("willow.cost.eur", costEur);
             span.setAttribute("willow.model.latency_ms", response.latencyMs());
+            span.setAttribute("gen_ai.response.finish_reasons", response.finishReason());
             if (budget != null) {
                 budget.recordUsage(route.model(), response.inputTokens(), response.outputTokens(), costEur);
                 budget.assertWithinBudget();
             }
-            LOGGER.info("LLM response: route={}, tokens={}/{}, costEur={}, latencyMs={}",
-                    routeName, response.inputTokens(), response.outputTokens(),
+            LOGGER.info("LLM response: route={}, tokens={}/{}, reasoningTokens={}, finishReason={}, costEur={}, "
+                            + "latencyMs={}",
+                    routeName, response.inputTokens(), response.outputTokens(), response.reasoningTokens(),
+                    response.finishReason().isEmpty() ? "unknown" : response.finishReason(),
                     String.format(Locale.ROOT, "%.4f", costEur), response.latencyMs());
+            if (response.hitOutputLimit() && boundedRequest.expectJson()) {
+                // A JSON answer cut off at the limit cannot be used; say so instead of reporting "invalid JSON".
+                throw new ModelOutputRejectedException("The model stopped at its output limit of "
+                        + boundedRequest.maxOutputTokens() + " tokens before finishing its answer ("
+                        + response.reasoningTokens() + " of " + response.outputTokens()
+                        + " output tokens went to hidden reasoning). Answer more briefly. Operators: lower the "
+                        + "reasoningEffort of route '" + routeName + "' or raise its output limit");
+            }
             span.setStatus(StatusCode.OK);
             return new ModelResponse(
                     response.content(),

@@ -149,6 +149,20 @@ class AdapterContractTest {
     }
 
     @Test
+    void repositoryFileListingReturnsFilesOnlyAndStopsAtTheRequestedLimit() {
+        GitLabAdapter adapter = new GitLabAdapter(baseUrl + "/api/v4", "test-token");
+
+        assertThat(adapter.listRepositoryFiles("group/project", "main", 100))
+                .containsExactly("pom.xml", "src/Main.java", "src/util/Text.java");
+        assertThat(adapter.listRepositoryFiles("group/project", "main", 2))
+                .containsExactly("pom.xml", "src/Main.java");
+        assertThat(adapter.listRepositoryFiles("group/project", "main", 0)).isEmpty();
+
+        assertThat(request("GET", "/api/v4/projects/group%2Fproject/repository/tree"
+                + "?recursive=true&per_page=100&page=1&ref=main")).isNotNull();
+    }
+
+    @Test
     void pipelineMergeRequestLookupUsesTheEncodedSourceBranch() {
         GitLabAdapter adapter = new GitLabAdapter(baseUrl + "/api/v4", "test-token");
 
@@ -276,6 +290,72 @@ class AdapterContractTest {
                 .hasMessageContaining("Invalid OpenAI-compatible model response");
     }
 
+    @Test
+    void openAiCompatibleAdapterJoinsTextPartsSkipsReasoningAndBillsHiddenTokens() {
+        ModelRouter router = new ModelRouter(modelProperties(baseUrl + "/v1-parts"), objectMapper);
+        var budget = new RunBudgetContext(10_000, 1.0);
+
+        ModelResponse response = ScopedValue.where(RunBudgetContext.CURRENT, budget).call(() -> router.complete(
+                new PromptRequest(UseCaseType.ISSUE_FIX, "system", "fix", true, 200, 0.1)));
+
+        assertThat(response.content()).isEqualTo("{\"ok\":true}");
+        // 500 tokens are in total_tokens but not in completion_tokens: hidden reasoning, billed as output.
+        assertThat(response.outputTokens()).isEqualTo(520);
+        assertThat(budget.tokensOutput()).isEqualTo(520);
+        assertThat(request("POST", "/v1-parts/chat/completions").body()).contains("\"reasoning_effort\":\"low\"");
+    }
+
+    @Test
+    void jsonAnswerCutOffAtTheOutputLimitIsRejectedWithTheReason() {
+        ModelRouter router = new ModelRouter(modelProperties(baseUrl + "/v1-length"), objectMapper);
+        var budget = new RunBudgetContext(10_000, 1.0);
+
+        assertThatThrownBy(() -> ScopedValue.where(RunBudgetContext.CURRENT, budget).call(() -> router.complete(
+                new PromptRequest(UseCaseType.ISSUE_FIX, "system", "fix", true, 300, 0.1))))
+                .isInstanceOf(com.willow.domain.model.ModelOutputRejectedException.class)
+                .hasMessageContaining("output limit of 300 tokens")
+                .hasMessageContaining("250 of 300 output tokens went to hidden reasoning")
+                .hasMessageContaining("route 'fixing'");
+        assertThat(budget.tokensOutput()).isEqualTo(300);
+        assertThat(request("POST", "/v1-length/chat/completions").body()).contains("\"reasoning_effort\":\"low\"");
+    }
+
+    @Test
+    void reasoningAllowanceRaisesTheProviderLimitButNotBeyondTheRemainingBudget() {
+        var route = new ModelRoutingProperties.Route("corporate-gateway", "m", 0, 0, "low", 1_000);
+        var props = new ModelRoutingProperties(
+                Map.of("corporate-gateway", new ModelRoutingProperties.Provider(
+                        "openai-compatible", baseUrl + "/v1", "")),
+                Map.of("fixing", route));
+        ModelRouter router = new ModelRouter(props, objectMapper);
+        var request = new PromptRequest(UseCaseType.ISSUE_FIX, "system", "fix", true, 200, 0.1);
+
+        ScopedValue.where(RunBudgetContext.CURRENT, new RunBudgetContext(10_000, 1.0))
+                .run(() -> router.complete(request));
+        assertThat(request("POST", "/v1/chat/completions").body()).contains("\"max_tokens\":1200");
+
+        requests.clear();
+        ScopedValue.where(RunBudgetContext.CURRENT, new RunBudgetContext(5_000, 1.0))
+                .run(() -> router.complete(request));
+        assertThat(request("POST", "/v1/chat/completions").body()).contains("\"max_tokens\":1200");
+
+        requests.clear();
+        var tight = new RunBudgetContext(2_500, 1.0);
+        tight.recordUsage("prior", 1_500, 0, 0.0);
+        // The stubbed answer itself uses 3000 tokens, so this call overruns the tight budget afterwards.
+        assertThatThrownBy(() -> ScopedValue.where(RunBudgetContext.CURRENT, tight)
+                .run(() -> router.complete(request)))
+                .isInstanceOf(com.willow.domain.model.BudgetExceededException.class);
+        assertThat(request("POST", "/v1/chat/completions").body()).contains("\"max_tokens\":1000");
+    }
+
+    @Test
+    void modelRouteRejectsAnUnknownReasoningEffort() {
+        assertThatThrownBy(() -> new ModelRoutingProperties.Route("corporate-gateway", "m", 0, 0, "extreme", null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("reasoningEffort");
+    }
+
     private ModelRoutingProperties modelProperties(String openAiBaseUrl) {
         return new ModelRoutingProperties(
                 Map.of(
@@ -284,13 +364,13 @@ class AdapterContractTest {
                         "local-ollama", new ModelRoutingProperties.Provider(
                                 "ollama", baseUrl + "/ollama", "none")),
                 Map.of(
-                        "triage", new ModelRoutingProperties.Route("local-ollama", "local-model", 0, 0),
+                        "triage", new ModelRoutingProperties.Route("local-ollama", "local-model", 0, 0, null, null),
                         "review-standard", new ModelRoutingProperties.Route(
-                                "corporate-gateway", "coding-model", 0.0009, 0.0028),
+                                "corporate-gateway", "coding-model", 0.0009, 0.0028, null, null),
                         "summary", new ModelRoutingProperties.Route(
-                                "local-ollama", "local-model", 0, 0),
+                                "local-ollama", "local-model", 0, 0, null, null),
                         "fixing", new ModelRoutingProperties.Route(
-                                "corporate-gateway", "strong-coding-model", 0.0028, 0.0138)));
+                                "corporate-gateway", "strong-coding-model", 0.0028, 0.0138, "low", null)));
     }
 
     private CapturedRequest request(String method, String path) {
@@ -337,6 +417,12 @@ class AdapterContractTest {
                       "position":{"new_path":"src/Main.java","new_line":12},"resolved":false}]}]
                     """;
         }
+        if (path.contains("/repository/tree?")) {
+            return """
+                    [{"path":"pom.xml","type":"blob"},{"path":"src","type":"tree"},
+                     {"path":"src/Main.java","type":"blob"},{"path":"src/util/Text.java","type":"blob"}]
+                    """;
+        }
         if (path.contains("/repository/files/")) {
             return "{\"encoding\":\"base64\",\"content\":\""
                     + Base64.getEncoder().encodeToString("class Main {}".getBytes(StandardCharsets.UTF_8)) + "\"}";
@@ -360,6 +446,22 @@ class AdapterContractTest {
             return """
                     {"choices":[{"message":{"content":"{\\"ok\\":true}"}}],
                      "usage":{"prompt_tokens":2000,"completion_tokens":1000}}
+                    """;
+        }
+        if (path.equals("/v1-parts/chat/completions")) {
+            return """
+                    {"choices":[{"finish_reason":"stop","message":{"content":[
+                      {"type":"reasoning","text":"thinking about it"},
+                      {"type":"text","thought":true,"text":"more thinking"},
+                      {"type":"text","text":"{\\"ok\\":"},{"type":"text","text":"true}"}]}}],
+                     "usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":620}}
+                    """;
+        }
+        if (path.equals("/v1-length/chat/completions")) {
+            return """
+                    {"choices":[{"finish_reason":"length","message":{"content":"{\\"changes\\":[{\\"fil"}}],
+                     "usage":{"prompt_tokens":100,"completion_tokens":300,
+                              "completion_tokens_details":{"reasoning_tokens":250}}}
                     """;
         }
         if (path.equals("/v1-no-usage/chat/completions")) {
