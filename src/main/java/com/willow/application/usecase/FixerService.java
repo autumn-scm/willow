@@ -90,7 +90,8 @@ public class FixerService {
     private static final int MAX_UNCHANGED_REASON_CHARS = 300;
     private static final int MAX_TITLE_CHARS = 200;
     /** Budget share of one completeness check, and the share kept back for it while completing. */
-    private static final double REVIEW_BUDGET_SHARE = 0.1;
+    private static final double REVIEW_BUDGET_SHARE = 0.15;
+    private static final int MAX_PRIOR_DIFF_CHARS = 6_000;
     /** A completion round starts only if at least this share of the run's budget is left. */
     private static final double MIN_COMPLETION_BUDGET_SHARE = 0.15;
     private static final Pattern FILE_REFERENCE = Pattern.compile(
@@ -238,7 +239,8 @@ public class FixerService {
         if (plan.files().size() > settings.maxFilesPerFix()) {
             return requestSplit(task, issue, plan, readyLabel);
         }
-        FixPatch patch = implementPlan(task.projectId(), context.defaultBranch(), context, issueBrief, plan).patch();
+        FixPatch patch = implementPlan(task.projectId(), context.defaultBranch(), context, issueBrief, plan, "")
+                .patch();
         validatePatch(patch, rules, rules.review().excludedPaths(), task.projectId());
 
         String branchName = botIdentity.branch("issue-" + issue.iid() + "-"
@@ -309,24 +311,43 @@ public class FixerService {
      * Generates the plan, then checks the result against the issue and generates what is still missing, up to
      * {@code max-completion-rounds} times. What the last check still finds missing is listed in the MR.
      */
+    /**
+     * @param priorChanges what the branch already changes before this run (a merge request's diff), shown to the
+     *                     completeness check so it judges the whole result; empty for a new fix
+     */
     private Implemented implementPlan(String projectId, String ref, RepositoryContext context, String issueBrief,
-                                      FixPlan plan) {
+                                      FixPlan plan, String priorChanges) {
         boolean checkCompleteness = settings.maxCompletionRounds() > 0;
         Generated first = generateSteps(projectId, context, issueBrief, plan, plan.knownContents(), List.of(),
                 checkCompleteness ? settings.completionBudgetShare() : 0.0);
         Map<String, StepChange> changes = new LinkedHashMap<>();
         Map<String, String> unchanged = new LinkedHashMap<>();
+        Map<String, String> failed = new LinkedHashMap<>();
         Map<String, Set<String>> instructions = new LinkedHashMap<>();
         plan.files().forEach(file -> addInstruction(instructions, file));
-        merge(first, changes, unchanged);
-        List<String> missing = checkCompleteness
-                ? completeFix(projectId, ref, context, issueBrief, plan, changes, unchanged, instructions)
-                : List.of();
+        merge(first, changes, unchanged, failed);
+        List<String> missing = new ArrayList<>(checkCompleteness
+                ? completeFix(projectId, ref, context, issueBrief, plan, priorChanges, changes, unchanged, failed,
+                instructions)
+                : List.of());
         if (changes.isEmpty()) {
+            if (!failed.isEmpty()) {
+                throw new ModelOutputRejectedException("No file could be changed: " + String.join("; ",
+                        failed.entrySet().stream().map(entry -> entry.getKey() + ": " + entry.getValue()).toList()));
+            }
             throw new ModelOutputRejectedException("The fix changes no file: every planned file was reported as "
                     + "needing no change (" + String.join("; ", unchanged.entrySet().stream()
                     .map(entry -> entry.getKey() + ": " + entry.getValue()).toList()) + ")");
         }
+        // A file whose step failed is a gap, unless the completeness check found the fix complete without it.
+        boolean checkedComplete = checkCompleteness && missing.isEmpty();
+        failed.forEach((path, reason) -> {
+            if (checkedComplete) {
+                unchanged.putIfAbsent(path, "not changed; the generated edits were rejected (" + reason + ")");
+            } else {
+                missing.add("`" + path + "`: no valid change could be generated (" + reason + ")");
+            }
+        });
         List<FileChange> fileChanges = changes.values().stream().map(stepChange -> stepChange.change()).toList();
         // The description lists what is committed, not what was planned, so it cannot claim a file that is not there.
         StringBuilder summary = new StringBuilder(plan.summary()).append("\n\nChanges:");
@@ -360,15 +381,18 @@ public class FixerService {
                                      RepositoryContext context,
                                      String issueBrief,
                                      FixPlan plan,
+                                     String priorChanges,
                                      Map<String, StepChange> changes,
                                      Map<String, String> unchanged,
+                                     Map<String, String> failed,
                                      Map<String, Set<String>> instructions) {
         Map<String, String> original = new HashMap<>(plan.knownContents());
         for (int round = 0; ; round++) {
             Map<String, String> current = currentContents(original, changes);
             FixPlanner.Review review;
             try {
-                review = reviewFix(projectId, ref, context, issueBrief, plan, changes, unchanged, original, current);
+                review = reviewFix(projectId, ref, context, issueBrief, plan, priorChanges, changes, unchanged,
+                        failed, original, current);
             } catch (ModelOutputRejectedException | BudgetExceededException exception) {
                 rethrowIfRunIsOverBudget(exception);
                 LOGGER.warn("Completeness check stopped, publishing the fix as it is: projectId={}, round={}, "
@@ -421,7 +445,7 @@ public class FixerService {
                 return missing;
             }
             review.files().forEach(file -> addInstruction(instructions, file));
-            merge(more, changes, unchanged);
+            merge(more, changes, unchanged, failed);
         }
     }
 
@@ -430,11 +454,17 @@ public class FixerService {
                                         RepositoryContext context,
                                         String issueBrief,
                                         FixPlan plan,
+                                        String priorChanges,
                                         Map<String, StepChange> changes,
                                         Map<String, String> unchanged,
+                                        Map<String, String> failed,
                                         Map<String, String> original,
                                         Map<String, String> current) {
         StringBuilder text = new StringBuilder();
+        if (!priorChanges.isBlank()) {
+            text.append("Already on the merge request branch before this request (diff against its target):\n")
+                    .append(priorChanges).append("\nMade now for this request:\n");
+        }
         for (StepChange stepChange : changes.values()) {
             FileChange change = stepChange.change();
             String before = original.get(change.filePath());
@@ -460,6 +490,11 @@ public class FixerService {
         if (!unchanged.isEmpty()) {
             text.append("\nPlanned files left unchanged:");
             unchanged.forEach((path, reason) -> text.append("\n- ").append(path).append(": ").append(reason));
+            text.append('\n');
+        }
+        if (!failed.isEmpty()) {
+            text.append("\nPlanned files that could not be changed (the generated edits were rejected):");
+            failed.forEach((path, reason) -> text.append("\n- ").append(path).append(": ").append(reason));
             text.append('\n');
         }
         RunBudgetContext budget = currentBudget();
@@ -492,7 +527,10 @@ public class FixerService {
     }
 
     /** Adds generated changes; a later change to a file replaces the earlier one, and a new file stays CREATE. */
-    private static void merge(Generated generated, Map<String, StepChange> changes, Map<String, String> unchanged) {
+    private static void merge(Generated generated,
+                              Map<String, StepChange> changes,
+                              Map<String, String> unchanged,
+                              Map<String, String> failed) {
         for (StepChange stepChange : generated.changes()) {
             String path = stepChange.change().filePath();
             StepChange prior = changes.get(path);
@@ -506,10 +544,17 @@ public class FixerService {
             }
             changes.put(path, new StepChange(change, stepChange.digest()));
             unchanged.remove(path);
+            failed.remove(path);
         }
         generated.unchanged().forEach((path, reason) -> {
             if (!changes.containsKey(path)) {
                 unchanged.putIfAbsent(path, reason);
+                failed.remove(path);
+            }
+        });
+        generated.failed().forEach((path, reason) -> {
+            if (!changes.containsKey(path) && !unchanged.containsKey(path)) {
+                failed.put(path, reason);
             }
         });
     }
@@ -539,8 +584,11 @@ public class FixerService {
         }
     }
 
-    /** What generation steps produced: changed files, and assigned files reported as needing no change. */
-    private record Generated(List<StepChange> changes, Map<String, String> unchanged) {}
+    /**
+     * What generation steps produced: changed files, assigned files reported as needing no change, and the files of
+     * steps whose output was still rejected after every attempt (with the reason).
+     */
+    private record Generated(List<StepChange> changes, Map<String, String> unchanged, Map<String, String> failed) {}
 
     /**
      * Generates a plan one step (a file, or the files of one module) at a time, each under its own budget slice.
@@ -561,27 +609,38 @@ public class FixerService {
         double reserveCostEur = budget == null ? 0 : budget.remainingCostEur() * reserveShare;
         List<StepChange> generated = new ArrayList<>();
         Map<String, String> unchanged = new LinkedHashMap<>();
+        Map<String, String> failed = new LinkedHashMap<>();
         for (int index = 0; index < steps.size(); index++) {
             List<FixPlan.PlannedFile> step = steps.get(index);
             List<StepChange> earlier = new ArrayList<>(earlierChanges);
             earlier.addAll(generated);
             String label = "fix step " + (index + 1) + " of " + steps.size();
             StepResult result;
-            if (budget == null) {
-                result = generateStep(projectId, context, issueBrief, plan, step, baseContents, earlier);
-            } else {
-                int stepsLeft = steps.size() - index;
-                int tokens = (int) Math.min(Integer.MAX_VALUE,
-                        Math.max(0, budget.remainingTokens() - reserveTokens) / stepsLeft);
-                double costEur = Math.max(0, budget.remainingCostEur() - reserveCostEur) / stepsLeft;
-                try (RunBudgetContext.Slice _ = budget.openSlice(label, tokens, costEur)) {
+            try {
+                if (budget == null) {
                     result = generateStep(projectId, context, issueBrief, plan, step, baseContents, earlier);
+                } else {
+                    int stepsLeft = steps.size() - index;
+                    int tokens = (int) Math.min(Integer.MAX_VALUE,
+                            Math.max(0, budget.remainingTokens() - reserveTokens) / stepsLeft);
+                    double costEur = Math.max(0, budget.remainingCostEur() - reserveCostEur) / stepsLeft;
+                    try (RunBudgetContext.Slice _ = budget.openSlice(label, tokens, costEur)) {
+                        result = generateStep(projectId, context, issueBrief, plan, step, baseContents, earlier);
+                    }
                 }
+            } catch (ModelOutputRejectedException | BudgetExceededException exception) {
+                // One step that cannot be generated does not cost the others; its files are reported as a gap.
+                rethrowIfRunIsOverBudget(exception);
+                LOGGER.warn("Fix step failed, continuing with the other steps: projectId={}, step={}, files={}, "
+                        + "reason={}", projectId, label, step.stream().map(file -> file.path()).toList(),
+                        exception.getMessage());
+                step.forEach(file -> failed.put(file.path(), exception.getMessage()));
+                continue;
             }
             generated.addAll(result.changes());
             unchanged.putAll(result.unchanged());
         }
-        return new Generated(generated, unchanged);
+        return new Generated(generated, unchanged, failed);
     }
 
     /** What one generation step returned: the files it changed and the assigned files it says need no change. */
@@ -607,8 +666,8 @@ public class FixerService {
             try {
                 // On the last attempt a file whose edits still change nothing is recorded as unchanged, so one
                 // stuck file does not cost the whole fix.
-                StepResult result = parseStepResult(parseJson(response.content()), baseContents,
-                        attempt >= settings.stepAttempts());
+                StepResult result = withoutOtherStepsFiles(parseStepResult(parseJson(response.content()),
+                        baseContents, attempt >= settings.stepAttempts()), step, plan, projectId);
                 verifyStepScope(result.changes(), step);
                 verifyStepCoverage(result, step);
                 return result;
@@ -728,6 +787,40 @@ public class FixerService {
         }
     }
 
+    /**
+     * Drops what a step answered for files the plan gives to another step: that step generates them (or already
+     * did). A model that sees the whole plan often does a neighbouring step's file too; that is not worth a retry.
+     */
+    private static StepResult withoutOtherStepsFiles(StepResult result,
+                                                     List<FixPlan.PlannedFile> step,
+                                                     FixPlan plan,
+                                                     String projectId) {
+        Set<String> assigned = new HashSet<>();
+        step.forEach(file -> assigned.add(file.path()));
+        Set<String> otherSteps = new HashSet<>();
+        plan.files().forEach(file -> {
+            if (!assigned.contains(file.path())) {
+                otherSteps.add(file.path());
+            }
+        });
+        List<StepChange> changes = new ArrayList<>();
+        List<String> dropped = new ArrayList<>();
+        for (StepChange change : result.changes()) {
+            if (otherSteps.contains(change.change().filePath())) {
+                dropped.add(change.change().filePath());
+            } else {
+                changes.add(change);
+            }
+        }
+        Map<String, String> unchanged = new LinkedHashMap<>(result.unchanged());
+        unchanged.keySet().removeIf(otherSteps::contains);
+        if (!dropped.isEmpty()) {
+            LOGGER.info("Fix step also answered for files of other steps, ignored: projectId={}, files={}",
+                    projectId, dropped);
+        }
+        return new StepResult(changes, unchanged);
+    }
+
     private static void verifyStepScope(List<StepChange> changes, List<FixPlan.PlannedFile> step) {
         Map<String, FileChange.Action> allowed = new LinkedHashMap<>();
         step.forEach(file -> allowed.put(file.path(), file.action()));
@@ -800,8 +893,10 @@ public class FixerService {
             failureNotifier.notifyCommentFixFailure(task.projectId(), task.targetIid(), discussionId, skipReason);
             return RunStatus.SKIPPED;
         }
-        String branchName = commentFixBranchName(mr.iid(), discussionId);
-        MergeRequestDetails existingProposal = scmPort
+        // The bot's own MR is already a proposal: fix it in place. Anyone else's branch is never pushed to.
+        boolean ownBranch = mr.sourceBranch().startsWith(botIdentity.slug() + "/");
+        String branchName = ownBranch ? "" : commentFixBranchName(mr.iid(), discussionId);
+        MergeRequestDetails existingProposal = ownBranch ? null : scmPort
                 .findOpenMergeRequestIidBySourceBranch(task.projectId(), branchName)
                 .map(proposalIid -> scmPort.getMergeRequest(task.projectId(), proposalIid))
                 .orElse(null);
@@ -811,8 +906,10 @@ public class FixerService {
                 || !mr.sourceBranch().equals(existingProposal.targetBranch()))) {
             throw new IllegalStateException("Existing comment-fix proposal does not match its discussion branch");
         }
-        String fixBranch = existingProposal == null ? branchName : existingProposal.sourceBranch();
-        String fileBranch = existingProposal == null ? mr.sourceBranch() : existingProposal.sourceBranch();
+        String fixBranch = ownBranch ? mr.sourceBranch()
+                : existingProposal == null ? branchName : existingProposal.sourceBranch();
+        String fileBranch = ownBranch ? mr.sourceBranch()
+                : existingProposal == null ? mr.sourceBranch() : existingProposal.sourceBranch();
         Optional<String> currentFile = scmPort.getFileContent(
                 task.projectId(), request.filePath(), fileBranch);
         if (currentFile.isEmpty()) {
@@ -842,13 +939,21 @@ public class FixerService {
         if (patch.changes().stream().anyMatch(change -> !request.filePath().equals(change.filePath()))) {
             throw new ModelOutputRejectedException("Review-comment fixes may only change the reviewed file");
         }
-        if (existingProposal == null) {
+        if (!ownBranch && existingProposal == null) {
             scmPort.createBranch(task.projectId(), branchName, mr.sourceBranch());
         }
         scmPort.commitChanges(task.projectId(), fixBranch, patch.commitMessage(), patch.changes());
         String explanation = patch.explanation().isBlank()
                 ? "The requested change was committed to the proposal branch."
                 : patch.explanation();
+        if (ownBranch) {
+            recordProposal(mr.iid());
+            scmPort.replyToDiscussion(task.projectId(), task.targetIid(), discussionId,
+                    "Committed the requested change to this merge request: " + explanation);
+            LOGGER.info("Comment fix committed to the bot's own MR: projectId={}, mr=!{}, file={}, branch={}",
+                    task.projectId(), mr.iid(), request.filePath(), fixBranch);
+            return RunStatus.COMPLETED;
+        }
         MergeRequestDetails proposal = existingProposal == null
                 ? scmPort.createMergeRequest(
                         task.projectId(),
@@ -914,7 +1019,8 @@ public class FixerService {
                     projectId, mr.iid(), plan.files().size());
             return RunStatus.SKIPPED;
         }
-        Implemented implemented = implementPlan(projectId, workRef, context, brief, plan);
+        Implemented implemented = implementPlan(projectId, workRef, context, brief, plan,
+                mergeRequestChanges(projectId, mr.iid()));
         FixPatch patch = implemented.patch();
         validatePatch(patch, context.rules(), context.rules().review().excludedPaths(), projectId);
 
@@ -952,6 +1058,25 @@ public class FixerService {
                         + "stillMissing={}", projectId, mr.iid(), commitBranch, ownBranch, patch.changes().size(),
                 implemented.missing().size());
         return RunStatus.COMPLETED;
+    }
+
+    /** The merge request's own diff, so the completeness check sees what the branch already does. */
+    private String mergeRequestChanges(String projectId, String mrIid) {
+        List<DiffFile> diffs;
+        try {
+            diffs = scmPort.getMergeRequestDiffs(projectId, mrIid);
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Merge request diff unavailable for the completeness check: projectId={}, mr=!{}, reason={}",
+                    projectId, mrIid, exception.getMessage());
+            return "";
+        }
+        StringBuilder text = new StringBuilder();
+        for (DiffFile diff : diffs == null ? List.<DiffFile>of() : diffs) {
+            text.append('\n').append(diff.deletedFile() ? "Deleted " : diff.newFile() ? "New file " : "Changed file ")
+                    .append(filePath(diff)).append(" (diff):\n")
+                    .append(FixPrompts.clip(valueOrEmpty(diff.unifiedDiff()), MAX_PRIOR_DIFF_CHARS)).append('\n');
+        }
+        return FixPrompts.clip(text.toString(), settings.maxPromptFileChars());
     }
 
     /** What a whole-MR request is about: the comment thread, the MR (with any "Not complete yet" list) and its issue. */
@@ -1204,7 +1329,7 @@ public class FixerService {
             throw new ModelOutputRejectedException(
                     "Fixing model response returned an empty 'changes' array; at least one change is required");
         }
-        return parseChangeNodes(changesNode, baseContents, null);
+        return parseChangeNodes(changesNode, baseContents, null, null);
     }
 
     /** Reads an issue-fix step's answer: changes, and assigned files it reports as needing no change. */
@@ -1215,7 +1340,8 @@ public class FixerService {
         JsonNode changesNode = root.path("changes");
         Map<String, String> unchanged = new LinkedHashMap<>();
         List<StepChange> changes = changesNode.isArray() && !changesNode.isEmpty()
-                ? parseChangeNodes(changesNode, baseContents, noOpIsUnchanged ? unchanged : null) : List.of();
+                ? parseChangeNodes(changesNode, baseContents, noOpIsUnchanged ? unchanged : null, unchanged)
+                : List.of();
         for (JsonNode node : root.path("unchanged")) {
             String path = textValue(node, "filePath");
             if (path == null || path.isBlank()) {
@@ -1240,7 +1366,8 @@ public class FixerService {
      */
     private List<StepChange> parseChangeNodes(JsonNode changesNode,
                                               Map<String, String> baseContents,
-                                              Map<String, String> noOpFiles) {
+                                              Map<String, String> noOpFiles,
+                                              Map<String, String> unchangedFiles) {
         List<StepChange> changes = new ArrayList<>();
         Set<String> paths = new HashSet<>();
         for (JsonNode node : changesNode) {
@@ -1250,6 +1377,12 @@ public class FixerService {
                 throw new ModelOutputRejectedException("Fixing model returned an invalid or duplicate file change");
             }
             String path = rawPath.replace('\\', '/');
+            if (unchangedFiles != null && FileActions.meansUnchanged(action)) {
+                String reason = textValue(node, "reason");
+                unchangedFiles.put(path, reason == null || reason.isBlank() ? "no change needed"
+                        : FixPrompts.clip(reason.strip(), MAX_UNCHANGED_REASON_CHARS));
+                continue;
+            }
             FileChange.Action parsedAction = FileActions.parse(action, "Fixing model");
             String fileContent = textValue(node, "content");
             JsonNode editsNode = node.path("edits");

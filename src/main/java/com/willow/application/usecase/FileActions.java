@@ -27,7 +27,15 @@ final class FileActions {
             Map.entry("REMOVE", FileChange.Action.DELETE),
             Map.entry("DELETED", FileChange.Action.DELETE));
 
+    private static final java.util.Set<String> UNCHANGED = java.util.Set.of(
+            "UNCHANGED", "NONE", "NO_CHANGE", "NOCHANGE", "NO CHANGE", "SKIP", "KEEP", "NOOP", "NO_OP");
+
     private FileActions() {
+    }
+
+    /** Whether the model used the action to say the file needs no change ("UNCHANGED", "NONE", "SKIP"). */
+    static boolean meansUnchanged(String action) {
+        return action != null && UNCHANGED.contains(action.strip().toUpperCase(Locale.ROOT));
     }
 
     /** @param who what answered, for the error ("Fixing model", "The planning model") */

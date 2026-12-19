@@ -44,6 +44,7 @@ final class FixPlanner {
     private static final int MAX_SUMMARY_CHARS = 1_500;
     private static final int MAX_MODULE_CHARS = 80;
     private static final int MAX_MISSING_ITEMS = 15;
+    private static final int REVIEW_RELATED_FILE_CHARS = 3_000;
     private static final String REVIEW_INSTRUCTIONS = """
             You check a proposed change against the issue it must implement. Do not write code.
             Compare the changes with the issue description and with every acceptance criterion, one by one.
@@ -58,7 +59,13 @@ final class FixPlanner {
             - Otherwise list each unmet requirement under "missing", and under "files" every file that still has
               to change, with instructions that name the methods, endpoints or tests to add. A file that was
               already changed may be listed again with action UPDATE.
-            - Only ask for what the issue requires: no refactoring, renaming or style changes.
+            - Only ask for what the issue requires: no refactoring, renaming or style changes. An example in
+              the issue ("e.g.", "such as") is not a requirement by itself.
+            - List an item as missing only when the changes and the code shown clearly do not implement it. Do not
+              list things you are unsure about, things to "verify", or things that may already be handled by code
+              you cannot see.
+            - The request may quote an earlier list of missing items. Do not repeat an item from it; decide each one
+              again from the changes and the code shown.
             - Use UPDATE or DELETE only for files that exist, CREATE only for new files, and copy paths exactly
               from the repository file list or from the changes.
             """.strip();
@@ -222,6 +229,20 @@ final class FixPlanner {
         StringBuilder content = new StringBuilder(FixPrompts.clip(issueBrief, 8_000))
                 .append("\n\nPlan that was followed: ").append(plan.summary())
                 .append("\n\nChanges made so far:\n").append(changesText);
+        boolean relatedHeading = false;
+        String mentioned = issueBrief + "\n" + changesText;
+        for (Map.Entry<String, String> related : plan.relatedContents().entrySet()) {
+            String type = FixPrompts.typeName(related.getKey());
+            if (type == null || !FixPrompts.mentions(mentioned, type)) {
+                continue;
+            }
+            if (!relatedHeading) {
+                content.append("\n\nRelated code as it is now (read only, may be cut):");
+                relatedHeading = true;
+            }
+            content.append("\nFile ").append(related.getKey()).append(":\n")
+                    .append(FixPrompts.clip(related.getValue(), REVIEW_RELATED_FILE_CHARS)).append('\n');
+        }
         if (!plan.repositoryPaths().isEmpty()) {
             content.append("\n\nRepository file list (paths most related to the issue):\n");
             plan.repositoryPaths().forEach(path -> content.append(path).append('\n'));

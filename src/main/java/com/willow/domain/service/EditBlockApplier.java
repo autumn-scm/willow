@@ -206,7 +206,8 @@ public final class EditBlockApplier {
 
     private static EditApplyException notFound(int number, String search) {
         return new EditApplyException("Edit " + number + ": the search text was not found in the file "
-                + "(starts with \"" + preview(search) + "\"). Copy it exactly from the current file.");
+                + "(starts with \"" + preview(search) + "\"). Copy it exactly from the current file; to add new "
+                + "code, use \"insertAfter\" with one line that exists in the file instead.");
     }
 
     private static EditApplyException ambiguous(int number, String search) {
