@@ -476,19 +476,80 @@ class FixerServiceTest {
     }
 
     @Test
-    void reviewCommentPostsFeedbackWhenMentionedOutsideInlineDiffFile() {
+    void generalCommentOnTheBotsOwnMergeRequestCommitsTheMissingChangesToItsBranch() {
+        String description = "Closes #42\n\nFix parser\n\n**Not complete yet.** Willow checked these changes "
+                + "against the issue and found this still missing; please finish it before merging:\n"
+                + "- Null input is not rejected\n\nSummary\n\n<!-- willow-summary -->";
+        MergeRequestDetails botMr = new MergeRequestDetails("id", "7", "project", "Fix parser", description,
+                "willow/issue-42-20261219", "main", "head", "base", false, "willow", List.of(), "opened", "mr-url");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(botMr);
+        when(scmPort.getMergeRequestDiscussions("project", "7")).thenReturn(List.of(
+                new DiscussionThread("discussion", "note", "alice",
+                        "@willow implement missing changes", null, null, false)));
+        when(scmPort.getIssue("project", "42")).thenReturn(new IssueDetails("i", "42", "project",
+                "Parser rejects null", "## Acceptance Criteria\n- null input throws", "alice",
+                List.of(), "opened", "issue-url"));
+        when(scmPort.getFileContent("project", "src/Parser.java", "willow/issue-42-20261219"))
+                .thenReturn(Optional.of("class Parser {}"));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(reply("""
+                {"summary":"Reject null input","commitMessage":"Reject null input",
+                 "files":[{"path":"src/Parser.java","action":"UPDATE","instructions":"Throw on null"}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/Parser.java","action":"UPDATE",
+                  "edits":[{"search":"class Parser {}","replace":"class Parser { void check() {} }"}]}]}
+                """));
+
+        assertThat(service.fixReviewComment(commentTask())).isEqualTo(RunStatus.COMPLETED);
+
+        ArgumentCaptor<PromptInput> prompts = ArgumentCaptor.forClass(PromptInput.class);
+        verify(promptPipeline, times(2)).complete(prompts.capture());
+        assertThat(prompts.getAllValues().getFirst().forgeContent())
+                .contains("@willow implement missing changes", "- Null input is not rejected",
+                        "Linked issue #42", "- null input throws");
+        verify(scmPort, never()).createBranch(any(), any(), any());
+        verify(scmPort, never()).createMergeRequest(any(), any(), any(), any(), any(), any());
+        verify(scmPort).commitChanges("project", "willow/issue-42-20261219", "Reject null input", List.of(
+                new FileChange("src/Parser.java", FileChange.Action.UPDATE, "class Parser { void check() {} }")));
+        ArgumentCaptor<String> updated = ArgumentCaptor.forClass(String.class);
+        verify(scmPort).updateMergeRequest(eq("project"), eq("7"), updated.capture(), eq(List.of()), eq(List.of()));
+        assertThat(updated.getValue())
+                .contains("**Completed in a follow-up commit.**", "Summary\n\n<!-- willow-summary -->")
+                .doesNotContain("Not complete yet", "Null input is not rejected");
+        verify(scmPort).replyToDiscussion(eq("project"), eq("7"), eq("discussion"),
+                argThat(body -> body.startsWith("Committed the requested changes to this merge request.")
+                        && body.contains("`src/Parser.java` (UPDATE)")));
+    }
+
+    @Test
+    void generalCommentOnSomeoneElsesMergeRequestOpensAProposalInsteadOfPushingToTheirBranch() {
         when(rulesLoader.load("project")).thenReturn(context());
         when(scmPort.getMergeRequest("project", "7")).thenReturn(mr());
         when(scmPort.getMergeRequestDiscussions("project", "7")).thenReturn(List.of(
                 new DiscussionThread("discussion", "note", "alice",
-                        "@willow please fix this", null, null, false)));
+                        "@willow add null handling to the parser", null, null, false)));
+        when(scmPort.getFileContent("project", "src/Parser.java", "feature"))
+                .thenReturn(Optional.of("class Parser {}"));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(reply("""
+                {"summary":"Handle null input","files":[{"path":"src/Parser.java","action":"UPDATE"}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/Parser.java","action":"UPDATE",
+                  "edits":[{"search":"class Parser {}","replace":"class Parser { void check() {} }"}]}]}
+                """));
+        when(scmPort.createMergeRequest(any(), any(), any(), any(), any(), any()))
+                .thenReturn(new MergeRequestDetails("p", "9", "project", "Follow-up", "", "willow/mr-fix", "feature",
+                        "head", "base", false, "willow", List.of(), "opened", "proposal-url"));
 
-        assertThat(service.fixReviewComment(commentTask())).isEqualTo(RunStatus.SKIPPED);
+        assertThat(service.fixReviewComment(commentTask())).isEqualTo(RunStatus.COMPLETED);
 
-        verify(promptPipeline, never()).complete(any());
-        verify(scmPort).replyToDiscussion("project", "7", "discussion",
-                "Willow was not able to answer due to: "
-                        + "no file path was found on this comment (comment-fix requires an inline diff comment on a file)");
+        String branch = "willow/mr-fix-7-" + UUID.nameUUIDFromBytes("discussion".getBytes(StandardCharsets.UTF_8));
+        verify(scmPort).createBranch("project", branch, "feature");
+        verify(scmPort).commitChanges(eq("project"), eq(branch), any(), any());
+        verify(scmPort, never()).commitChanges(eq("project"), eq("feature"), any(), any());
+        verify(scmPort).createMergeRequest(eq("project"), eq(branch), eq("feature"),
+                eq("Follow-up for !7: Handle null input"), any(), eq(List.of("willow::automated")));
+        verify(scmPort).replyToDiscussion(eq("project"), eq("7"), eq("discussion"),
+                argThat(body -> body.startsWith("Opened proposal MR !9 (proposal-url).")));
     }
 
     @Test

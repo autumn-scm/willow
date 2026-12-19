@@ -234,11 +234,11 @@ public class FixerService {
         Map<String, String> seedFiles = loadRelevantFiles(
                 task.projectId(), context.defaultBranch(), issueText + "\n" + acceptanceCriteria);
 
-        FixPlan plan = planFix(task.projectId(), context, issueBrief, title, seedFiles);
+        FixPlan plan = planFix(task.projectId(), context.defaultBranch(), context, issueBrief, title, seedFiles);
         if (plan.files().size() > settings.maxFilesPerFix()) {
             return requestSplit(task, issue, plan, readyLabel);
         }
-        FixPatch patch = implementPlan(task.projectId(), context, issueBrief, plan);
+        FixPatch patch = implementPlan(task.projectId(), context.defaultBranch(), context, issueBrief, plan).patch();
         validatePatch(patch, rules, rules.review().excludedPaths(), task.projectId());
 
         String branchName = botIdentity.branch("issue-" + issue.iid() + "-"
@@ -261,19 +261,20 @@ public class FixerService {
     }
 
     private FixPlan planFix(String projectId,
+                            String ref,
                             RepositoryContext context,
                             String issueBrief,
                             String fallbackSummary,
                             Map<String, String> seedFiles) {
         RunBudgetContext budget = currentBudget();
         if (budget == null) {
-            return planner.plan(projectId, context.defaultBranch(), context, issueBrief, fallbackSummary, seedFiles);
+            return planner.plan(projectId, ref, context, issueBrief, fallbackSummary, seedFiles);
         }
         double share = settings.planningBudgetShare();
         int tokens = (int) Math.min(budget.remainingTokens(), Math.round(budget.maxTokensPerJob() * share));
         double costEur = Math.min(budget.remainingCostEur(), budget.maxCostEurPerJob() * share);
         try (RunBudgetContext.Slice _ = budget.openSlice("fix planning", tokens, costEur)) {
-            return planner.plan(projectId, context.defaultBranch(), context, issueBrief, fallbackSummary, seedFiles);
+            return planner.plan(projectId, ref, context, issueBrief, fallbackSummary, seedFiles);
         }
     }
 
@@ -308,7 +309,8 @@ public class FixerService {
      * Generates the plan, then checks the result against the issue and generates what is still missing, up to
      * {@code max-completion-rounds} times. What the last check still finds missing is listed in the MR.
      */
-    private FixPatch implementPlan(String projectId, RepositoryContext context, String issueBrief, FixPlan plan) {
+    private Implemented implementPlan(String projectId, String ref, RepositoryContext context, String issueBrief,
+                                      FixPlan plan) {
         boolean checkCompleteness = settings.maxCompletionRounds() > 0;
         Generated first = generateSteps(projectId, context, issueBrief, plan, plan.knownContents(), List.of(),
                 checkCompleteness ? settings.completionBudgetShare() : 0.0);
@@ -318,7 +320,7 @@ public class FixerService {
         plan.files().forEach(file -> addInstruction(instructions, file));
         merge(first, changes, unchanged);
         List<String> missing = checkCompleteness
-                ? completeFix(projectId, context, issueBrief, plan, changes, unchanged, instructions)
+                ? completeFix(projectId, ref, context, issueBrief, plan, changes, unchanged, instructions)
                 : List.of();
         if (changes.isEmpty()) {
             throw new ModelOutputRejectedException("The fix changes no file: every planned file was reported as "
@@ -340,19 +342,21 @@ public class FixerService {
             unchanged.forEach((path, reason) -> summary.append("\n- `").append(path).append("`: ").append(reason));
         }
         if (!missing.isEmpty()) {
-            summary.append("\n\n**Not complete yet.** ").append(botIdentity.name())
-                    .append(" checked these changes against the issue and found this still missing; ")
-                    .append("please finish it before merging:");
+            summary.append("\n\n").append(incompleteIntro());
             missing.forEach(item -> summary.append("\n- ").append(item));
         }
-        return new FixPatch(fileChanges, plan.commitMessage(), summary.toString(), "");
+        return new Implemented(new FixPatch(fileChanges, plan.commitMessage(), summary.toString(), ""), missing);
     }
+
+    /** A generated fix, and what the last completeness check still found missing (empty when complete). */
+    private record Implemented(FixPatch patch, List<String> missing) {}
 
     /**
      * Checks the changes against the issue and generates what is missing, until the check finds the fix complete
      * or a limit is reached (rounds, files per fix, budget, or an unusable answer). Returns what is still missing.
      */
     private List<String> completeFix(String projectId,
+                                     String ref,
                                      RepositoryContext context,
                                      String issueBrief,
                                      FixPlan plan,
@@ -364,7 +368,7 @@ public class FixerService {
             Map<String, String> current = currentContents(original, changes);
             FixPlanner.Review review;
             try {
-                review = reviewFix(projectId, context, issueBrief, plan, changes, unchanged, original, current);
+                review = reviewFix(projectId, ref, context, issueBrief, plan, changes, unchanged, original, current);
             } catch (ModelOutputRejectedException | BudgetExceededException exception) {
                 rethrowIfRunIsOverBudget(exception);
                 LOGGER.warn("Completeness check stopped, publishing the fix as it is: projectId={}, round={}, "
@@ -422,6 +426,7 @@ public class FixerService {
     }
 
     private FixPlanner.Review reviewFix(String projectId,
+                                        String ref,
                                         RepositoryContext context,
                                         String issueBrief,
                                         FixPlan plan,
@@ -459,14 +464,14 @@ public class FixerService {
         }
         RunBudgetContext budget = currentBudget();
         if (budget == null) {
-            return planner.review(projectId, context.defaultBranch(), context, issueBrief, plan, text.toString(),
+            return planner.review(projectId, ref, context, issueBrief, plan, text.toString(),
                     current);
         }
         int tokens = (int) Math.min(budget.remainingTokens(),
                 Math.round(budget.maxTokensPerJob() * REVIEW_BUDGET_SHARE));
         double costEur = Math.min(budget.remainingCostEur(), budget.maxCostEurPerJob() * REVIEW_BUDGET_SHARE);
         try (RunBudgetContext.Slice _ = budget.openSlice("completeness check", tokens, costEur)) {
-            return planner.review(projectId, context.defaultBranch(), context, issueBrief, plan, text.toString(),
+            return planner.review(projectId, ref, context, issueBrief, plan, text.toString(),
                     current);
         }
     }
@@ -778,6 +783,11 @@ public class FixerService {
                         || Objects.equals(thread.noteId(), noteId))
                 .findFirst()
                 .orElse(null);
+        if (request != null && (request.filePath() == null || request.filePath().isBlank())
+                && mr.sourceBranch() != null && !mr.sourceBranch().isBlank()) {
+            // A general comment asks for work on the merge request as a whole, not on one file.
+            return fixWholeMergeRequest(task, context, mr, discussionId, discussion);
+        }
         if (request == null || request.filePath() == null || request.filePath().isBlank()
                 || mr.sourceBranch() == null || mr.sourceBranch().isBlank()) {
             LOGGER.info("Comment fix skipped (missing discussion context or file path): projectId={}, mr=!{}, discussionId={}",
@@ -786,7 +796,7 @@ public class FixerService {
                     ? "the merge request has no source branch"
                     : (request == null
                             ? "the review discussion context could not be found"
-                            : "no file path was found on this comment (comment-fix requires an inline diff comment on a file)");
+                            : "no file path was found on this comment");
             failureNotifier.notifyCommentFixFailure(task.projectId(), task.targetIid(), discussionId, skipReason);
             return RunStatus.SKIPPED;
         }
@@ -860,6 +870,167 @@ public class FixerService {
                 task.projectId(), mr.iid(), request.filePath(), fixBranch,
                 proposal == null ? "?" : proposal.iid(), existingProposal != null);
         return RunStatus.COMPLETED;
+    }
+
+    /**
+     * Handles a bot mention in a general merge request comment ("implement the missing changes"): plans and
+     * generates the change across files like an issue fix, starting from the MR branch as it is now.
+     * <p>
+     * On the bot's own MR (its source branch carries the bot prefix) the fix is committed to that branch and the
+     * "Not complete yet" list in the description is updated: the MR is already a proposal, and a proposal on top
+     * of it would only split the review. On anyone else's MR the bot never pushes to their branch; it opens (or
+     * updates) a proposal MR targeting it, as for inline comments.
+     */
+    private RunStatus fixWholeMergeRequest(WebhookTask task,
+                                           RepositoryContext context,
+                                           MergeRequestDetails mr,
+                                           String discussionId,
+                                           List<DiscussionThread> discussion) {
+        String projectId = task.projectId();
+        boolean ownBranch = mr.sourceBranch().startsWith(botIdentity.slug() + "/");
+        // Only a proposal MR on someone else's branch uses it; empty on the bot's own branch.
+        String proposalBranch = ownBranch ? "" : botIdentity.branch("mr-fix-" + mr.iid() + "-"
+                + discussionToken(discussionId));
+        MergeRequestDetails existingProposal = ownBranch ? null : scmPort
+                .findOpenMergeRequestIidBySourceBranch(projectId, proposalBranch)
+                .map(proposalIid -> scmPort.getMergeRequest(projectId, proposalIid))
+                .filter(found -> "opened".equalsIgnoreCase(valueOrEmpty(found.state()))
+                        && proposalBranch.equals(found.sourceBranch())
+                        && mr.sourceBranch().equals(found.targetBranch()))
+                .orElse(null);
+        String commitBranch = ownBranch ? mr.sourceBranch() : proposalBranch;
+        String workRef = ownBranch || existingProposal != null ? commitBranch : mr.sourceBranch();
+
+        String title = injectionGuard.neutralize(mr.title(), projectId);
+        String brief = mergeRequestBrief(projectId, context, mr, title, discussion);
+        Map<String, String> seedFiles = loadRelevantFiles(projectId, workRef, brief);
+        FixPlan plan = planFix(projectId, workRef, context, brief, title, seedFiles);
+        if (plan.files().size() > settings.maxFilesPerFix()) {
+            replyOnMergeRequest(projectId, mr.iid(), discussionId, botIdentity.name()
+                    + " planned this request and it would change " + plan.files().size()
+                    + " files, more than the limit of " + settings.maxFilesPerFix()
+                    + " for one automated change, so nothing was committed. Please ask for a smaller part at a time.");
+            LOGGER.info("MR comment fix skipped (plan too large): projectId={}, mr=!{}, plannedFiles={}",
+                    projectId, mr.iid(), plan.files().size());
+            return RunStatus.SKIPPED;
+        }
+        Implemented implemented = implementPlan(projectId, workRef, context, brief, plan);
+        FixPatch patch = implemented.patch();
+        validatePatch(patch, context.rules(), context.rules().review().excludedPaths(), projectId);
+
+        if (!ownBranch && existingProposal == null) {
+            scmPort.createBranch(projectId, proposalBranch, mr.sourceBranch());
+        }
+        scmPort.commitChanges(projectId, commitBranch, patch.commitMessage(), patch.changes());
+        String reply;
+        if (ownBranch) {
+            scmPort.updateMergeRequest(projectId, mr.iid(),
+                    updatedIncompleteSection(valueOrEmpty(mr.description()), implemented.missing()),
+                    List.of(), List.of());
+            recordProposal(mr.iid());
+            reply = "Committed the requested changes to this merge request.";
+        } else {
+            MergeRequestDetails proposal = existingProposal != null ? existingProposal
+                    : scmPort.createMergeRequest(projectId, proposalBranch, mr.sourceBranch(),
+                            "Follow-up for !" + mr.iid() + ": " + mergeRequestTitle(plan),
+                            "Proposed changes requested in a comment on !" + mr.iid() + ".\n\n" + patch.mrSummary(),
+                            List.of(botIdentity.label("automated")));
+            recordProposal(proposal.iid());
+            String reference = "!" + proposal.iid()
+                    + (proposal.webUrl() == null || proposal.webUrl().isBlank() ? "" : " (" + proposal.webUrl() + ")");
+            reply = (existingProposal == null ? "Opened" : "Updated") + " proposal MR " + reference + ".";
+        }
+        StringBuilder message = new StringBuilder(reply).append("\n\nChanged files:");
+        patch.changes().forEach(change -> message.append("\n- `").append(change.filePath()).append("` (")
+                .append(change.action()).append(')'));
+        if (!implemented.missing().isEmpty()) {
+            message.append("\n\nStill missing after this change:");
+            implemented.missing().forEach(item -> message.append("\n- ").append(item));
+        }
+        replyOnMergeRequest(projectId, mr.iid(), discussionId, guardrails.redact(message.toString(), projectId));
+        LOGGER.info("MR comment fix completed: projectId={}, mr=!{}, branch={}, ownBranch={}, filesChanged={}, "
+                        + "stillMissing={}", projectId, mr.iid(), commitBranch, ownBranch, patch.changes().size(),
+                implemented.missing().size());
+        return RunStatus.COMPLETED;
+    }
+
+    /** What a whole-MR request is about: the comment thread, the MR (with any "Not complete yet" list) and its issue. */
+    private String mergeRequestBrief(String projectId,
+                                     RepositoryContext context,
+                                     MergeRequestDetails mr,
+                                     String title,
+                                     List<DiscussionThread> discussion) {
+        StringBuilder brief = new StringBuilder("Request from a comment on merge request !").append(mr.iid())
+                .append(". Work on top of the merge request branch as it is now; what it already contains ")
+                .append("does not need to be redone.\n\nComment thread:\n");
+        for (DiscussionThread entry : discussion) {
+            brief.append(entry.authorUsername() == null ? "unknown" : entry.authorUsername()).append(": ")
+                    .append(injectionGuard.neutralize(entry.body(), projectId)).append('\n');
+        }
+        String description = injectionGuard.neutralize(valueOrEmpty(mr.description()), projectId);
+        brief.append("\nMerge request: ").append(title).append("\nDescription:\n").append(description).append('\n');
+        Matcher closes = CLOSES_ISSUE.matcher(valueOrEmpty(mr.description()));
+        if (closes.find()) {
+            try {
+                IssueDetails issue = scmPort.getIssue(projectId, closes.group(1));
+                String issueDescription = injectionGuard.neutralize(issue.description(), projectId);
+                brief.append("\nLinked issue #").append(issue.iid()).append(": ")
+                        .append(injectionGuard.neutralize(issue.title(), projectId))
+                        .append("\nDescription:\n").append(issueDescription)
+                        .append("\nAcceptance criteria:\n")
+                        .append(acceptanceCriteria(issueDescription, context.rules().triage().acceptanceCriteriaHeading()))
+                        .append('\n');
+            } catch (RuntimeException exception) {
+                LOGGER.warn("Linked issue #{} unavailable for MR comment fix: projectId={}, mr=!{}",
+                        closes.group(1), projectId, mr.iid());
+            }
+        }
+        return brief.toString();
+    }
+
+    private static final Pattern CLOSES_ISSUE = Pattern.compile(
+            "(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#(\\d+)");
+    private static final Pattern INCOMPLETE_SECTION = Pattern.compile(
+            "\\*\\*Not complete yet\\.\\*\\*[^\\n]*(?:\\n- [^\\n]*)*");
+
+    /** First line of the "Not complete yet" list; the hint tells a reviewer how to have the rest done. */
+    private String incompleteIntro() {
+        return "**Not complete yet.** " + botIdentity.name()
+                + " checked these changes against the issue and found this still missing. Comment `@"
+                + botIdentity.slug() + " implement missing changes` on this merge request to have "
+                + botIdentity.name() + " add it, or finish it yourself before merging:";
+    }
+
+    /** Replaces the "Not complete yet" list of the bot's MR description with what is missing now. */
+    private String updatedIncompleteSection(String description, List<String> missing) {
+        StringBuilder section = new StringBuilder();
+        if (missing.isEmpty()) {
+            section.append("**Completed in a follow-up commit.** ").append(botIdentity.name())
+                    .append(" added the changes that were listed as missing here.");
+        } else {
+            section.append(incompleteIntro());
+            missing.forEach(item -> section.append("\n- ").append(item));
+        }
+        Matcher matcher = INCOMPLETE_SECTION.matcher(description);
+        if (matcher.find()) {
+            return description.substring(0, matcher.start()) + section + description.substring(matcher.end());
+        }
+        return missing.isEmpty() ? description : description + "\n\n" + section;
+    }
+
+    private void replyOnMergeRequest(String projectId, String mrIid, String discussionId, String body) {
+        if (discussionId != null && !discussionId.isBlank()) {
+            scmPort.replyToDiscussion(projectId, mrIid, discussionId, body);
+        } else {
+            scmPort.postMergeRequestComment(projectId, mrIid, body);
+        }
+    }
+
+    private static String discussionToken(String discussionId) {
+        if (discussionId == null || discussionId.isBlank()) {
+            throw new IllegalArgumentException("Review-comment discussion ID must not be blank");
+        }
+        return UUID.nameUUIDFromBytes(discussionId.getBytes(StandardCharsets.UTF_8)).toString();
     }
 
     private static void recordProposal(String mergeRequestIid) {

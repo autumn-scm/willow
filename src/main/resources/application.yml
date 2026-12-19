@@ -71,6 +71,12 @@ willow:
             max-tokens-per-job: 120000
             max-cost-eur-per-job: 1.00
             max-duration-per-job: 15m
+        # A bot mention in a general MR comment ("implement the missing changes") is planned and generated
+        # like an issue fix; inline comment fixes are one model call and stay far below this.
+        comment-fix:
+            max-tokens-per-job: 120000
+            max-cost-eur-per-job: 1.00
+            max-duration-per-job: 15m
     observability:
         otlp:
             enabled: ${OTLP_TRACING_ENABLED:true}
