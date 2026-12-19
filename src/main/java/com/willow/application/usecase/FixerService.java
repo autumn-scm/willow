@@ -78,7 +78,9 @@ public class FixerService {
             it with "..." or skip lines inside it. To ADD code (a method, endpoint, field, import or test),
             do not use "search": give {"insertAfter": "<one existing line, copied exactly>", "insert": "<the
             new lines>"} or {"insertBefore": "...", "insert": "..."}; the new lines are added next to that line
-            and nothing else changes. Never resend a whole existing file. DELETE needs no content.
+            and nothing else changes. The anchor must occur only once: "@Test", "}" or an annotation alone is
+            not unique. To add a method or test at the end of a class, give {"insertAtEnd": true, "insert":
+            "<the new lines>"}; it needs no anchor. Never resend a whole existing file. DELETE needs no content.
             Inside JSON strings, escape every double quote as \\" and every line break as \\n.
             Change only the files assigned to this step. If an assigned file already does what the plan needs,
             do not invent an edit: list it under "unchanged" as {"filePath": "...", "reason": "..."} instead.
@@ -239,8 +241,8 @@ public class FixerService {
         if (plan.files().size() > settings.maxFilesPerFix()) {
             return requestSplit(task, issue, plan, readyLabel);
         }
-        FixPatch patch = implementPlan(task.projectId(), context.defaultBranch(), context, issueBrief, plan, "")
-                .patch();
+        FixPatch patch = implementPlan(task.projectId(), context.defaultBranch(), context, issueBrief, issueBrief,
+                plan, "").patch();
         validatePatch(patch, rules, rules.review().excludedPaths(), task.projectId());
 
         String branchName = botIdentity.branch("issue-" + issue.iid() + "-"
@@ -310,13 +312,15 @@ public class FixerService {
     /**
      * Generates the plan, then checks the result against the issue and generates what is still missing, up to
      * {@code max-completion-rounds} times. What the last check still finds missing is listed in the MR.
-     */
-    /**
+     *
      * @param priorChanges what the branch already changes before this run (a merge request's diff), shown to the
      *                     completeness check so it judges the whole result; empty for a new fix
+     * @param checkBrief what the completeness check judges the result against: the issue and the human request,
+     *                   without the bot's own earlier list of missing items, so a guess from an earlier check
+     *                   cannot become a requirement
      */
     private Implemented implementPlan(String projectId, String ref, RepositoryContext context, String issueBrief,
-                                      FixPlan plan, String priorChanges) {
+                                      String checkBrief, FixPlan plan, String priorChanges) {
         boolean checkCompleteness = settings.maxCompletionRounds() > 0;
         Generated first = generateSteps(projectId, context, issueBrief, plan, plan.knownContents(), List.of(),
                 checkCompleteness ? settings.completionBudgetShare() : 0.0);
@@ -327,8 +331,8 @@ public class FixerService {
         plan.files().forEach(file -> addInstruction(instructions, file));
         merge(first, changes, unchanged, failed);
         List<String> missing = new ArrayList<>(checkCompleteness
-                ? completeFix(projectId, ref, context, issueBrief, plan, priorChanges, changes, unchanged, failed,
-                instructions)
+                ? completeFix(projectId, ref, context, issueBrief, checkBrief, plan, priorChanges, changes, unchanged,
+                failed, instructions)
                 : List.of());
         if (changes.isEmpty()) {
             if (!failed.isEmpty()) {
@@ -380,6 +384,7 @@ public class FixerService {
                                      String ref,
                                      RepositoryContext context,
                                      String issueBrief,
+                                     String checkBrief,
                                      FixPlan plan,
                                      String priorChanges,
                                      Map<String, StepChange> changes,
@@ -387,11 +392,12 @@ public class FixerService {
                                      Map<String, String> failed,
                                      Map<String, Set<String>> instructions) {
         Map<String, String> original = new HashMap<>(plan.knownContents());
+        Set<String> previousMissing = Set.of();
         for (int round = 0; ; round++) {
             Map<String, String> current = currentContents(original, changes);
             FixPlanner.Review review;
             try {
-                review = reviewFix(projectId, ref, context, issueBrief, plan, priorChanges, changes, unchanged,
+                review = reviewFix(projectId, ref, context, checkBrief, plan, priorChanges, changes, unchanged,
                         failed, original, current);
             } catch (ModelOutputRejectedException | BudgetExceededException exception) {
                 rethrowIfRunIsOverBudget(exception);
@@ -415,9 +421,15 @@ public class FixerService {
                     : review.missing();
             Set<String> touched = new LinkedHashSet<>(changes.keySet());
             review.files().forEach(file -> touched.add(file.path()));
+            Set<String> missingNow = normalized(missing);
+            boolean repeated = round > 0 && missingNow.equals(previousMissing);
+            previousMissing = missingNow;
             String stop = null;
             if (review.files().isEmpty()) {
                 stop = "the check named no file to change";
+            } else if (repeated) {
+                // Another round would ask the same model for the same items again; it rarely ends differently.
+                stop = "the check found the same gaps again after they were worked on";
             } else if (round >= settings.maxCompletionRounds()) {
                 stop = "completion round limit of " + settings.maxCompletionRounds() + " reached";
             } else if (touched.size() > settings.maxFilesPerFix()) {
@@ -509,6 +521,13 @@ public class FixerService {
             return planner.review(projectId, ref, context, issueBrief, plan, text.toString(),
                     current);
         }
+    }
+
+    /** Missing items compared without case, spacing or punctuation differences, to notice a repeated answer. */
+    private static Set<String> normalized(List<String> items) {
+        Set<String> result = new HashSet<>();
+        items.forEach(item -> result.add(item.toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z0-9]+", " ").strip()));
+        return result;
     }
 
     /** The current text of every file the fix knows: the original, with the changes so far applied. */
@@ -639,61 +658,238 @@ public class FixerService {
             }
             generated.addAll(result.changes());
             unchanged.putAll(result.unchanged());
+            if (!result.failed().isEmpty()) {
+                LOGGER.warn("Fix step left files without a valid change, continuing with the other steps: "
+                        + "projectId={}, step={}, files={}, reason={}", projectId, label,
+                        result.failed().keySet(), String.join(" | ", result.failed().values()));
+                failed.putAll(result.failed());
+            }
         }
         return new Generated(generated, unchanged, failed);
     }
 
-    /** What one generation step returned: the files it changed and the assigned files it says need no change. */
-    private record StepResult(List<StepChange> changes, Map<String, String> unchanged) {}
+    /**
+     * What one generation step returned: the files it changed, the assigned files it says need no change, and the
+     * assigned files for which no valid change came back after every attempt (with the reason).
+     */
+    private record StepResult(List<StepChange> changes, Map<String, String> unchanged, Map<String, String> failed) {}
 
+    /**
+     * Generates one step. Every file of the step is judged on its own: a file whose change applies is kept, and a
+     * retry asks only for the files that are still open (with what was wrong with each), so one bad edit does not
+     * throw away the good ones. A change the model gives for a file the plan assigns to another step is dropped
+     * before its edits are applied; that step generates it.
+     */
     private StepResult generateStep(String projectId,
-                                          RepositoryContext context,
-                                          String issueBrief,
-                                          FixPlan plan,
-                                          List<FixPlan.PlannedFile> step,
-                                          Map<String, String> baseContents,
-                                          List<StepChange> earlier) {
+                                    RepositoryContext context,
+                                    String issueBrief,
+                                    FixPlan plan,
+                                    List<FixPlan.PlannedFile> step,
+                                    Map<String, String> baseContents,
+                                    List<StepChange> earlier) {
+        Map<String, FixPlan.PlannedFile> open = new LinkedHashMap<>();
+        step.forEach(file -> open.put(file.path(), file));
+        Set<String> otherSteps = new HashSet<>();
+        plan.files().forEach(file -> {
+            if (!open.containsKey(file.path())) {
+                otherSteps.add(file.path());
+            }
+        });
+        List<StepChange> accepted = new ArrayList<>();
+        Map<String, String> unchanged = new LinkedHashMap<>();
         String feedback = null;
         for (int attempt = 1; ; attempt++) {
-            ModelResponse response = promptPipeline.complete(new PromptInput(
-                    UseCaseType.ISSUE_FIX,
-                    "Implement only the assigned part of an approved fix plan for the issue. "
-                            + "Make the smallest complete change; do not claim tests were run.\n\n"
-                            + STEP_RESPONSE_CONTRACT,
-                    "gitlab_issue_fix_step",
-                    stepContent(issueBrief, plan, step, baseContents, earlier, feedback),
-                    projectId, context.agentsMd(), true, settings.stepMaxOutputTokens(), 0.1, "fixing"));
+            boolean lastAttempt = attempt >= settings.stepAttempts();
+            List<StepChange> shown = new ArrayList<>(earlier);
+            shown.addAll(accepted);
+            ModelResponse response;
             try {
-                // On the last attempt a file whose edits still change nothing is recorded as unchanged, so one
-                // stuck file does not cost the whole fix.
-                StepResult result = withoutOtherStepsFiles(parseStepResult(parseJson(response.content()),
-                        baseContents, attempt >= settings.stepAttempts()), step, plan, projectId);
-                verifyStepScope(result.changes(), step);
-                verifyStepCoverage(result, step);
-                return result;
-            } catch (IllegalArgumentException exception) {
-                if (attempt >= settings.stepAttempts()) {
+                response = promptPipeline.complete(new PromptInput(
+                        UseCaseType.ISSUE_FIX,
+                        "Implement only the assigned part of an approved fix plan for the issue. "
+                                + "Make the smallest complete change; do not claim tests were run.\n\n"
+                                + STEP_RESPONSE_CONTRACT,
+                        "gitlab_issue_fix_step",
+                        stepContent(issueBrief, plan, List.copyOf(open.values()), baseContents, shown, feedback),
+                        projectId, context.agentsMd(), true, settings.stepMaxOutputTokens(), 0.1, "fixing"));
+            } catch (BudgetExceededException exception) {
+                // A retry that no longer fits the step's slice keeps what the earlier attempt produced.
+                rethrowIfRunIsOverBudget(exception);
+                if (accepted.isEmpty() && unchanged.isEmpty()) {
                     throw exception;
                 }
-                LOGGER.warn("Fix step output rejected, retrying: projectId={}, attempt={}, outputChars={}, reason={}",
-                        projectId, attempt, response.content() == null ? 0 : response.content().length(),
-                        exception.getMessage());
-                LOGGER.debug("Rejected fix step output: {}", FixPrompts.clip(
-                        response.content() == null ? "" : response.content(), 4_000));
-                feedback = exception.getMessage();
-                if (feedback.contains("returned invalid JSON")) {
-                    feedback += ". Escape every double quote inside a string as \\\" and every line break as \\n, "
-                            + "and answer with the JSON object only.";
+                Map<String, String> failed = new LinkedHashMap<>();
+                open.keySet().forEach(path -> failed.put(path, exception.getMessage()));
+                return new StepResult(accepted, unchanged, failed);
+            }
+            Map<String, String> problems = new LinkedHashMap<>();
+            List<String> notes = new ArrayList<>();
+            String answerProblem = null;
+            try {
+                readStepAnswer(parseJson(response.content()), open, otherSteps, baseContents, lastAttempt,
+                        accepted, unchanged, problems, notes, projectId);
+            } catch (ModelOutputRejectedException exception) {
+                answerProblem = exception.getMessage();
+            }
+            if (open.isEmpty()) {
+                return new StepResult(accepted, unchanged, Map.of());
+            }
+            String reason = answerProblem != null ? answerProblem : stepProblems(open.keySet(), problems, notes);
+            if (lastAttempt) {
+                Map<String, String> failed = new LinkedHashMap<>();
+                for (String path : open.keySet()) {
+                    failed.put(path, answerProblem != null ? answerProblem
+                            : problems.getOrDefault(path, stepProblems(Set.of(path), Map.of(), notes)));
                 }
-                if (feedback.contains(EditBlockApplier.NO_CHANGE_MESSAGE)) {
-                    feedback += " If this file already needs no change, list it under \"unchanged\" with a reason "
-                            + "instead of sending an edit.";
-                }
+                return new StepResult(accepted, unchanged, failed);
+            }
+            LOGGER.warn("Fix step output rejected, retrying: projectId={}, attempt={}, outputChars={}, kept={}, "
+                            + "open={}, reason={}", projectId, attempt,
+                    response.content() == null ? 0 : response.content().length(),
+                    accepted.size() + unchanged.size(), open.keySet(), reason);
+            LOGGER.debug("Rejected fix step output: {}", FixPrompts.clip(
+                    response.content() == null ? "" : response.content(), 4_000));
+            feedback = reason;
+            if (!accepted.isEmpty() || !unchanged.isEmpty()) {
+                feedback += "\nThe other files of this step were accepted; answer only for the files listed under "
+                        + "\"Assigned to this step\".";
+            }
+            if (feedback.contains("returned invalid JSON")) {
+                feedback += "\nEscape every double quote inside a string as \\\" and every line break as \\n, "
+                        + "and answer with the JSON object only.";
+            }
+            if (feedback.contains(EditBlockApplier.NO_CHANGE_MESSAGE)) {
+                feedback += "\nIf a file already needs no change, list it under \"unchanged\" with a reason "
+                        + "instead of sending an edit.";
             }
         }
     }
 
-    private String stepContent(String issueBrief,
+    /**
+     * Reads one step answer file by file. Accepted changes and unchanged entries are added to {@code accepted} and
+     * {@code unchanged} and their files removed from {@code open}; what was wrong with an open file goes to
+     * {@code problems}, and remarks about files outside the step to {@code notes}.
+     */
+    private void readStepAnswer(JsonNode root,
+                                Map<String, FixPlan.PlannedFile> open,
+                                Set<String> otherSteps,
+                                Map<String, String> baseContents,
+                                boolean lastAttempt,
+                                List<StepChange> accepted,
+                                Map<String, String> unchanged,
+                                Map<String, String> problems,
+                                List<String> notes,
+                                String projectId) {
+        if (!root.isObject()) {
+            throw new ModelOutputRejectedException("Fixing model response must be a JSON object");
+        }
+        Set<String> seen = new HashSet<>();
+        List<String> dropped = new ArrayList<>();
+        Map<String, StepChange> changed = new LinkedHashMap<>();
+        for (JsonNode node : root.path("changes")) {
+            String rawPath = textValue(node, "filePath");
+            String action = textValue(node, "action");
+            if (rawPath == null || rawPath.isBlank() || action == null) {
+                notes.add("A change without \"filePath\" or \"action\" was ignored.");
+                continue;
+            }
+            String path = rawPath.strip().replace('\\', '/');
+            if (otherSteps.contains(path)) {
+                dropped.add(path);
+                continue;
+            }
+            FixPlan.PlannedFile planned = open.get(path);
+            if (planned == null) {
+                if (!changed.containsKey(path) && accepted.stream().noneMatch(c -> c.change().filePath().equals(path))
+                        && !unchanged.containsKey(path)) {
+                    notes.add("Change to " + path + " is not part of this step; change only: "
+                            + String.join(", ", open.keySet()));
+                }
+                continue;
+            }
+            if (!seen.add(path)) {
+                problems.put(path, path + " is listed more than once; give one change with all its edits.");
+                changed.remove(path);
+                continue;
+            }
+            if (FileActions.meansUnchanged(action)) {
+                String reason = textValue(node, "reason");
+                unchanged.put(path, reason == null || reason.isBlank() ? "no change needed"
+                        : FixPrompts.clip(reason.strip(), MAX_UNCHANGED_REASON_CHARS));
+                continue;
+            }
+            try {
+                StepChange change = parseChangeNode(node, path, action, baseContents);
+                if (change.change().action() != planned.action()) {
+                    throw new ModelOutputRejectedException("The plan says " + planned.action() + " for " + path
+                            + " but the change uses " + change.change().action());
+                }
+                rejectBrokenJava(List.of(change), baseContents);
+                changed.put(path, change);
+            } catch (EditBlockApplier.NoChangeException exception) {
+                if (lastAttempt) {
+                    // One stuck file does not cost the whole fix; it is reported as unchanged.
+                    unchanged.put(path, "the proposed edits did not change the file");
+                } else {
+                    problems.put(path, path + ": " + exception.getMessage());
+                }
+            } catch (ModelOutputRejectedException exception) {
+                problems.put(path, exception.getMessage().startsWith(path) ? exception.getMessage()
+                        : path + ": " + exception.getMessage());
+            }
+        }
+        for (JsonNode node : root.path("unchanged")) {
+            String rawPath = textValue(node, "filePath");
+            if (rawPath == null || rawPath.isBlank()) {
+                notes.add("Every \"unchanged\" entry needs a filePath.");
+                continue;
+            }
+            String path = rawPath.strip().replace('\\', '/');
+            if (!open.containsKey(path)) {
+                if (!otherSteps.contains(path) && !unchanged.containsKey(path)) {
+                    notes.add(path + " is not part of this step; list as unchanged only: "
+                            + String.join(", ", open.keySet()));
+                }
+                continue;
+            }
+            if (changed.containsKey(path) || problems.containsKey(path)) {
+                continue; // a change was given for it; that answer counts
+            }
+            String reason = textValue(node, "reason");
+            reason = reason == null || reason.isBlank() ? "no reason given" : reason.strip();
+            unchanged.put(path, FixPrompts.clip(reason, MAX_UNCHANGED_REASON_CHARS));
+        }
+        if (!dropped.isEmpty()) {
+            LOGGER.info("Fix step also answered for files of other steps, ignored: projectId={}, files={}",
+                    projectId, dropped);
+        }
+        changed.forEach((path, change) -> {
+            accepted.add(change);
+            unchanged.remove(path);
+        });
+        open.keySet().removeIf(path -> changed.containsKey(path) || unchanged.containsKey(path));
+    }
+
+    /** What the model must correct for the files that are still open. */
+    private static String stepProblems(Set<String> openPaths, Map<String, String> problems, List<String> notes) {
+        List<String> lines = new ArrayList<>();
+        List<String> silent = new ArrayList<>();
+        for (String path : openPaths) {
+            if (problems.containsKey(path)) {
+                lines.add(problems.get(path));
+            } else {
+                silent.add(path);
+            }
+        }
+        if (!silent.isEmpty()) {
+            lines.add("No change was given for " + String.join(", ", silent) + ". Every file assigned to this step "
+                    + "needs a change, or an entry under \"unchanged\" with a reason.");
+        }
+        lines.addAll(notes);
+        return String.join("\n", lines);
+    }
+
+        private String stepContent(String issueBrief,
                                FixPlan plan,
                                List<FixPlan.PlannedFile> step,
                                Map<String, String> baseContents,
@@ -755,85 +951,6 @@ public class FixerService {
             }
             content.append("\nFile ").append(related.getKey()).append(":\n")
                     .append(FixPrompts.clip(related.getValue(), FixPrompts.RELATED_FILE_CHARS)).append('\n');
-        }
-    }
-
-    /**
-     * A step must account for every file assigned to it, as a change or as explicitly unchanged; a silently
-     * skipped file would be a lie in the MR. Files reported unchanged must be assigned ones.
-     */
-    private static void verifyStepCoverage(StepResult result, List<FixPlan.PlannedFile> step) {
-        Set<String> assigned = new HashSet<>();
-        step.forEach(file -> assigned.add(file.path()));
-        Set<String> accounted = new HashSet<>(result.unchanged().keySet());
-        for (String path : result.unchanged().keySet()) {
-            if (!assigned.contains(path)) {
-                throw new ModelOutputRejectedException(path + " is not part of this step; list as unchanged only: "
-                        + String.join(", ", assigned));
-            }
-        }
-        result.changes().forEach(change -> {
-            if (!accounted.add(change.change().filePath())) {
-                throw new ModelOutputRejectedException(change.change().filePath()
-                        + " is listed both as changed and as unchanged");
-            }
-        });
-        List<String> missing = step.stream().map(file -> file.path()).filter(path -> !accounted.contains(path))
-                .toList();
-        if (!missing.isEmpty()) {
-            throw new ModelOutputRejectedException("No change was given for " + String.join(", ", missing)
-                    + ". Every file assigned to this step needs a change, or an entry under \"unchanged\" "
-                    + "with a reason.");
-        }
-    }
-
-    /**
-     * Drops what a step answered for files the plan gives to another step: that step generates them (or already
-     * did). A model that sees the whole plan often does a neighbouring step's file too; that is not worth a retry.
-     */
-    private static StepResult withoutOtherStepsFiles(StepResult result,
-                                                     List<FixPlan.PlannedFile> step,
-                                                     FixPlan plan,
-                                                     String projectId) {
-        Set<String> assigned = new HashSet<>();
-        step.forEach(file -> assigned.add(file.path()));
-        Set<String> otherSteps = new HashSet<>();
-        plan.files().forEach(file -> {
-            if (!assigned.contains(file.path())) {
-                otherSteps.add(file.path());
-            }
-        });
-        List<StepChange> changes = new ArrayList<>();
-        List<String> dropped = new ArrayList<>();
-        for (StepChange change : result.changes()) {
-            if (otherSteps.contains(change.change().filePath())) {
-                dropped.add(change.change().filePath());
-            } else {
-                changes.add(change);
-            }
-        }
-        Map<String, String> unchanged = new LinkedHashMap<>(result.unchanged());
-        unchanged.keySet().removeIf(otherSteps::contains);
-        if (!dropped.isEmpty()) {
-            LOGGER.info("Fix step also answered for files of other steps, ignored: projectId={}, files={}",
-                    projectId, dropped);
-        }
-        return new StepResult(changes, unchanged);
-    }
-
-    private static void verifyStepScope(List<StepChange> changes, List<FixPlan.PlannedFile> step) {
-        Map<String, FileChange.Action> allowed = new LinkedHashMap<>();
-        step.forEach(file -> allowed.put(file.path(), file.action()));
-        for (StepChange change : changes) {
-            FileChange.Action planned = allowed.get(change.change().filePath());
-            if (planned == null) {
-                throw new ModelOutputRejectedException("Change to " + change.change().filePath()
-                        + " is not part of this step; change only: " + String.join(", ", allowed.keySet()));
-            }
-            if (planned != change.change().action()) {
-                throw new ModelOutputRejectedException("The plan says " + planned + " for "
-                        + change.change().filePath() + " but the change uses " + change.change().action());
-            }
         }
     }
 
@@ -1007,7 +1124,8 @@ public class FixerService {
         String workRef = ownBranch || existingProposal != null ? commitBranch : mr.sourceBranch();
 
         String title = injectionGuard.neutralize(mr.title(), projectId);
-        String brief = mergeRequestBrief(projectId, context, mr, title, discussion);
+        String checkBrief = mergeRequestBrief(projectId, context, mr, title, discussion);
+        String brief = checkBrief + earlierCheckNote(projectId, mr);
         Map<String, String> seedFiles = loadRelevantFiles(projectId, workRef, brief);
         FixPlan plan = planFix(projectId, workRef, context, brief, title, seedFiles);
         if (plan.files().size() > settings.maxFilesPerFix()) {
@@ -1019,7 +1137,7 @@ public class FixerService {
                     projectId, mr.iid(), plan.files().size());
             return RunStatus.SKIPPED;
         }
-        Implemented implemented = implementPlan(projectId, workRef, context, brief, plan,
+        Implemented implemented = implementPlan(projectId, workRef, context, brief, checkBrief, plan,
                 mergeRequestChanges(projectId, mr.iid()));
         FixPatch patch = implemented.patch();
         validatePatch(patch, context.rules(), context.rules().review().excludedPaths(), projectId);
@@ -1050,7 +1168,7 @@ public class FixerService {
         patch.changes().forEach(change -> message.append("\n- `").append(change.filePath()).append("` (")
                 .append(change.action()).append(')'));
         if (!implemented.missing().isEmpty()) {
-            message.append("\n\nStill missing after this change:");
+            message.append("\n\n").append(STILL_MISSING_HEADING);
             implemented.missing().forEach(item -> message.append("\n- ").append(item));
         }
         replyOnMergeRequest(projectId, mr.iid(), discussionId, guardrails.redact(message.toString(), projectId));
@@ -1079,7 +1197,11 @@ public class FixerService {
         return FixPrompts.clip(text.toString(), settings.maxPromptFileChars());
     }
 
-    /** What a whole-MR request is about: the comment thread, the MR (with any "Not complete yet" list) and its issue. */
+    /**
+     * What a whole-MR request is about: the comment thread, the MR and the issue it closes. The bot's own lists of
+     * missing items (in its replies and in the description) are left out of the thread and the description: they
+     * are guesses of an earlier check, not requirements; see {@link #earlierCheckNote}.
+     */
     private String mergeRequestBrief(String projectId,
                                      RepositoryContext context,
                                      MergeRequestDetails mr,
@@ -1089,10 +1211,16 @@ public class FixerService {
                 .append(". Work on top of the merge request branch as it is now; what it already contains ")
                 .append("does not need to be redone.\n\nComment thread:\n");
         for (DiscussionThread entry : discussion) {
+            String body = valueOrEmpty(entry.body());
+            int report = body.indexOf(STILL_MISSING_HEADING);
+            if (report >= 0) {
+                body = body.substring(0, report).stripTrailing();
+            }
             brief.append(entry.authorUsername() == null ? "unknown" : entry.authorUsername()).append(": ")
-                    .append(injectionGuard.neutralize(entry.body(), projectId)).append('\n');
+                    .append(injectionGuard.neutralize(body, projectId)).append('\n');
         }
-        String description = injectionGuard.neutralize(valueOrEmpty(mr.description()), projectId);
+        String description = INCOMPLETE_SECTION.matcher(
+                injectionGuard.neutralize(valueOrEmpty(mr.description()), projectId)).replaceFirst("").strip();
         brief.append("\nMerge request: ").append(title).append("\nDescription:\n").append(description).append('\n');
         Matcher closes = CLOSES_ISSUE.matcher(valueOrEmpty(mr.description()));
         if (closes.find()) {
@@ -1115,6 +1243,25 @@ public class FixerService {
 
     private static final Pattern CLOSES_ISSUE = Pattern.compile(
             "(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#(\\d+)");
+    /**
+     * The "Not complete yet" list of the MR description, marked as the guess of an earlier check, for the planner
+     * and the generation steps only. The completeness check judges against the issue and the request instead, so
+     * an item an earlier check made up does not keep coming back as a requirement. Empty when there is no list.
+     */
+    private String earlierCheckNote(String projectId, MergeRequestDetails mr) {
+        Matcher incomplete = INCOMPLETE_SECTION.matcher(
+                injectionGuard.neutralize(valueOrEmpty(mr.description()), projectId));
+        if (!incomplete.find()) {
+            return "";
+        }
+        String items = incomplete.group().lines().skip(1).collect(java.util.stream.Collectors.joining("\n"));
+        return items.isBlank() ? "" : "\nAn earlier automatic check listed these items as missing. It may be wrong: "
+                + "check each item against the code and the issue, skip what the code already does or the issue "
+                + "does not ask for, and implement the rest:\n" + items + '\n';
+    }
+
+    /** Heading of the list of missing items in the bot's reply to a comment fix. */
+    private static final String STILL_MISSING_HEADING = "Still missing after this change:";
     private static final Pattern INCOMPLETE_SECTION = Pattern.compile(
             "\\*\\*Not complete yet\\.\\*\\*[^\\n]*(?:\\n- [^\\n]*)*");
 
@@ -1329,45 +1476,10 @@ public class FixerService {
             throw new ModelOutputRejectedException(
                     "Fixing model response returned an empty 'changes' array; at least one change is required");
         }
-        return parseChangeNodes(changesNode, baseContents, null, null);
+        return parseChangeNodes(changesNode, baseContents);
     }
 
-    /** Reads an issue-fix step's answer: changes, and assigned files it reports as needing no change. */
-    private StepResult parseStepResult(JsonNode root, Map<String, String> baseContents, boolean noOpIsUnchanged) {
-        if (!root.isObject()) {
-            throw new ModelOutputRejectedException("Fixing model response must be a JSON object");
-        }
-        JsonNode changesNode = root.path("changes");
-        Map<String, String> unchanged = new LinkedHashMap<>();
-        List<StepChange> changes = changesNode.isArray() && !changesNode.isEmpty()
-                ? parseChangeNodes(changesNode, baseContents, noOpIsUnchanged ? unchanged : null, unchanged)
-                : List.of();
-        for (JsonNode node : root.path("unchanged")) {
-            String path = textValue(node, "filePath");
-            if (path == null || path.isBlank()) {
-                throw new ModelOutputRejectedException("Every 'unchanged' entry needs a filePath");
-            }
-            String reason = textValue(node, "reason");
-            reason = reason == null || reason.isBlank() ? "no reason given" : reason.strip();
-            unchanged.put(path.strip().replace('\\', '/'),
-                    reason.length() > MAX_UNCHANGED_REASON_CHARS
-                            ? reason.substring(0, MAX_UNCHANGED_REASON_CHARS) : reason);
-        }
-        if (changes.isEmpty() && unchanged.isEmpty()) {
-            throw new ModelOutputRejectedException("Fixing model response must include a non-empty 'changes' "
-                    + "array, or list the assigned files that need no change under 'unchanged'");
-        }
-        return new StepResult(changes, unchanged);
-    }
-
-    /**
-     * @param noOpFiles when not null, a file whose edits change nothing is added here (with the reason) instead
-     *                  of being rejected
-     */
-    private List<StepChange> parseChangeNodes(JsonNode changesNode,
-                                              Map<String, String> baseContents,
-                                              Map<String, String> noOpFiles,
-                                              Map<String, String> unchangedFiles) {
+private List<StepChange> parseChangeNodes(JsonNode changesNode, Map<String, String> baseContents) {
         List<StepChange> changes = new ArrayList<>();
         Set<String> paths = new HashSet<>();
         for (JsonNode node : changesNode) {
@@ -1377,74 +1489,85 @@ public class FixerService {
                 throw new ModelOutputRejectedException("Fixing model returned an invalid or duplicate file change");
             }
             String path = rawPath.replace('\\', '/');
-            if (unchangedFiles != null && FileActions.meansUnchanged(action)) {
-                String reason = textValue(node, "reason");
-                unchangedFiles.put(path, reason == null || reason.isBlank() ? "no change needed"
-                        : FixPrompts.clip(reason.strip(), MAX_UNCHANGED_REASON_CHARS));
-                continue;
+            try {
+                changes.add(parseChangeNode(node, path, action, baseContents));
+            } catch (EditBlockApplier.NoChangeException exception) {
+                throw new ModelOutputRejectedException(path + ": " + exception.getMessage(), exception);
             }
-            FileChange.Action parsedAction = FileActions.parse(action, "Fixing model");
-            String fileContent = textValue(node, "content");
-            JsonNode editsNode = node.path("edits");
-            if (parsedAction == FileChange.Action.UPDATE && editsNode.isArray() && !editsNode.isEmpty()) {
-                String current = baseContents.get(path);
-                if (current == null) {
-                    throw new ModelOutputRejectedException("Edits cannot be applied to " + path
-                            + " because its current content was not provided");
-                }
-                List<EditBlock> edits = new ArrayList<>();
-                for (JsonNode edit : editsNode) {
-                    String after = textValue(edit, "insertAfter");
-                    String before = textValue(edit, "insertBefore");
-                    if (after != null || before != null) {
-                        String inserted = textValue(edit, "insert") != null
-                                ? textValue(edit, "insert") : textValue(edit, "text");
-                        String anchor = after != null ? after : before;
-                        if (anchor.isBlank() || inserted == null || inserted.isBlank()) {
-                            throw new ModelOutputRejectedException("Every insert for " + path
-                                    + " needs an existing line in \"insertAfter\" or \"insertBefore\" and the "
-                                    + "text to add in \"insert\"");
-                        }
-                        edits.add(after != null ? EditBlock.insertAfter(anchor, inserted)
-                                : EditBlock.insertBefore(anchor, inserted));
-                        continue;
-                    }
-                    String search = textValue(edit, "search");
-                    if (search == null || search.isEmpty()) {
-                        throw new ModelOutputRejectedException("Every edit for " + path
-                                + " needs non-empty \"search\" text and a \"replace\" text, or an "
-                                + "\"insertAfter\" / \"insertBefore\" line with \"insert\" text");
-                    }
-                    String replace = textValue(edit, "replace");
-                    edits.add(new EditBlock(search, replace == null ? "" : replace));
-                }
-                try {
-                    String updated = EditBlockApplier.apply(current, edits);
-                    changes.add(new StepChange(new FileChange(path, parsedAction, updated),
-                            digest(edits.stream().map(editBlock -> editBlock.replace()).collect(
-                                    java.util.stream.Collectors.joining("\n...\n")))));
-                } catch (EditBlockApplier.NoChangeException exception) {
-                    if (noOpFiles == null) {
-                        throw new ModelOutputRejectedException(path + ": " + exception.getMessage(), exception);
-                    }
-                    noOpFiles.put(path, "the proposed edits did not change the file");
-                } catch (EditBlockApplier.EditApplyException exception) {
-                    throw new ModelOutputRejectedException(path + ": " + exception.getMessage(), exception);
-                }
-                continue;
-            }
-            if (parsedAction != FileChange.Action.DELETE && fileContent == null) {
-                throw new ModelOutputRejectedException("Create and update changes require file content"
-                        + (parsedAction == FileChange.Action.UPDATE ? " or edits" : ""));
-            }
-            changes.add(new StepChange(new FileChange(path, parsedAction, fileContent),
-                    digest(fileContent == null ? "(deleted)" : fileContent)));
         }
         rejectBrokenJava(changes, baseContents);
         return changes;
     }
 
     /**
+     * Reads one entry of a {@code changes} array. UPDATE edit blocks are applied to the file's current text; an
+     * {@link EditBlockApplier.NoChangeException} is passed on so the caller can decide what a no-op means.
+     */
+    private StepChange parseChangeNode(JsonNode node, String path, String action, Map<String, String> baseContents) {
+        FileChange.Action parsedAction = FileActions.parse(action, "Fixing model");
+        String fileContent = textValue(node, "content");
+        JsonNode editsNode = node.path("edits");
+        if (parsedAction == FileChange.Action.UPDATE && editsNode.isArray() && !editsNode.isEmpty()) {
+            String current = baseContents.get(path);
+            if (current == null) {
+                throw new ModelOutputRejectedException("Edits cannot be applied to " + path
+                        + " because its current content was not provided");
+            }
+            List<EditBlock> edits = new ArrayList<>();
+            for (JsonNode edit : editsNode) {
+                String inserted = textValue(edit, "insert") != null ? textValue(edit, "insert") : textValue(edit, "text");
+                if (edit.path("insertAtEnd").asBoolean(false)) {
+                    if (inserted == null || inserted.isBlank()) {
+                        throw new ModelOutputRejectedException("Every \"insertAtEnd\" edit for " + path
+                                + " needs the text to add in \"insert\"");
+                    }
+                    edits.add(EditBlock.insertAtEnd(inserted));
+                    continue;
+                }
+                String after = textValue(edit, "insertAfter");
+                String before = textValue(edit, "insertBefore");
+                if (after != null || before != null) {
+                    String anchor = after != null ? after : before;
+                    if (anchor.isBlank() || inserted == null || inserted.isBlank()) {
+                        throw new ModelOutputRejectedException("Every insert for " + path
+                                + " needs an existing line in \"insertAfter\" or \"insertBefore\" and the "
+                                + "text to add in \"insert\"");
+                    }
+                    edits.add(after != null ? EditBlock.insertAfter(anchor, inserted)
+                            : EditBlock.insertBefore(anchor, inserted));
+                    continue;
+                }
+                String search = textValue(edit, "search");
+                if (search == null || search.isEmpty()) {
+                    throw new ModelOutputRejectedException("Every edit for " + path
+                            + " needs non-empty \"search\" text and a \"replace\" text, an "
+                            + "\"insertAfter\" / \"insertBefore\" line with \"insert\" text, or "
+                            + "\"insertAtEnd\": true with \"insert\" text");
+                }
+                String replace = textValue(edit, "replace");
+                edits.add(new EditBlock(search, replace == null ? "" : replace));
+            }
+            String updated;
+            try {
+                updated = EditBlockApplier.apply(current, edits);
+            } catch (EditBlockApplier.NoChangeException exception) {
+                throw exception;
+            } catch (EditBlockApplier.EditApplyException exception) {
+                throw new ModelOutputRejectedException(path + ": " + exception.getMessage(), exception);
+            }
+            return new StepChange(new FileChange(path, parsedAction, updated),
+                    digest(edits.stream().map(editBlock -> editBlock.replace()).collect(
+                            java.util.stream.Collectors.joining("\n...\n"))));
+        }
+        if (parsedAction != FileChange.Action.DELETE && fileContent == null) {
+            throw new ModelOutputRejectedException("Create and update changes require file content"
+                    + (parsedAction == FileChange.Action.UPDATE ? " or edits" : ""));
+        }
+        return new StepChange(new FileChange(path, parsedAction, fileContent),
+                digest(fileContent == null ? "(deleted)" : fileContent));
+    }
+
+        /**
      * Refuses a generated or edited {@code .java} file that no longer parses, so a stray fragment is sent back
      * to the model instead of reaching the repository. A file that already failed to parse before the change
      * is left alone.

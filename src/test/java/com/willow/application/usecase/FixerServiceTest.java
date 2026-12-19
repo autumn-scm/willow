@@ -1730,6 +1730,160 @@ class FixerServiceTest {
                 "class Parser {\n    void parse() { /* null-safe */ }\n}\n")));
     }
 
+    @Test
+    void stepKeepsTheFilesThatAppliedAndAsksAgainOnlyForTheOthers() {
+        readyIssue("Add cancel to ShipmentController and ShipmentService");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getFileContent("project", "src/ShipmentService.java", "main"))
+                .thenReturn(Optional.of("class ShipmentService {\n}\n"));
+        when(scmPort.getFileContent("project", "src/ShipmentController.java", "main"))
+                .thenReturn(Optional.of("class ShipmentController {\n}\n"));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(reply("""
+                {"summary":"Add cancel","commitMessage":"Add cancel","files":[
+                  {"path":"src/ShipmentService.java","action":"UPDATE","module":"shipment","instructions":"Add cancel"},
+                  {"path":"src/ShipmentController.java","action":"UPDATE","module":"shipment","instructions":"Expose it"}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/ShipmentService.java","action":"UPDATE",
+                  "edits":[{"search":"class ShipmentService {","replace":"class ShipmentService {\\n void cancel() {}"}]},
+                  {"filePath":"src/ShipmentController.java","action":"UPDATE",
+                  "edits":[{"search":"class Missing {","replace":"class Missing { }"}]}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/ShipmentController.java","action":"UPDATE",
+                  "edits":[{"insertAtEnd":true,"insert":"void cancel() {}"}]}]}
+                """));
+        when(scmPort.createMergeRequest(any(), any(), any(), any(), any(), any()))
+                .thenReturn(new MergeRequestDetails("mr", "12", "project", "Fix", "", "willow/issue-42", "main",
+                        "head", "base", false, "willow", List.of(), "opened", "url"));
+
+        assertThat(service.fixIssue(issueTask())).isEqualTo(RunStatus.COMPLETED);
+
+        ArgumentCaptor<PromptInput> prompts = ArgumentCaptor.forClass(PromptInput.class);
+        verify(promptPipeline, times(3)).complete(prompts.capture());
+        assertThat(prompts.getAllValues().get(2).forgeContent())
+                .contains("File src/ShipmentController.java (UPDATE)", "src/ShipmentController.java: Edit 1",
+                        "The other files of this step were accepted")
+                .doesNotContain("File src/ShipmentService.java (UPDATE)");
+        verify(scmPort).commitChanges("project", "willow/issue-42-20261206150000", "Add cancel", List.of(
+                new FileChange("src/ShipmentService.java", FileChange.Action.UPDATE,
+                        "class ShipmentService {\n void cancel() {}\n}\n"),
+                new FileChange("src/ShipmentController.java", FileChange.Action.UPDATE,
+                        "class ShipmentController {\n    void cancel() {}\n}\n")));
+    }
+
+    @Test
+    void brokenEditsForAFileOfAnotherStepAreIgnoredInsteadOfRejectingTheStep() {
+        readyIssue("Add cancel to ShipmentController and ShipmentService");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getFileContent("project", "src/ShipmentService.java", "main"))
+                .thenReturn(Optional.of("class ShipmentService {\n}\n"));
+        when(scmPort.getFileContent("project", "src/ShipmentController.java", "main"))
+                .thenReturn(Optional.of("class ShipmentController {\n}\n"));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(reply("""
+                {"summary":"Add cancel","commitMessage":"Add cancel","files":[
+                  {"path":"src/ShipmentService.java","action":"UPDATE","instructions":"Add cancel"},
+                  {"path":"src/ShipmentController.java","action":"UPDATE","instructions":"Expose it"}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/ShipmentService.java","action":"UPDATE",
+                  "edits":[{"insertAtEnd":true,"insert":"void cancel() {}"}]},
+                  {"filePath":"src/ShipmentController.java","action":"UPDATE",
+                  "edits":[{"search":"class Missing {","replace":"class Missing { }"}]}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/ShipmentController.java","action":"UPDATE",
+                  "edits":[{"insertAtEnd":true,"insert":"void cancel() {}"}]}]}
+                """));
+        when(scmPort.createMergeRequest(any(), any(), any(), any(), any(), any()))
+                .thenReturn(new MergeRequestDetails("mr", "12", "project", "Fix", "", "willow/issue-42", "main",
+                        "head", "base", false, "willow", List.of(), "opened", "url"));
+
+        assertThat(service.fixIssue(issueTask())).isEqualTo(RunStatus.COMPLETED);
+
+        // Plan and one call per step: the controller edits in the first step's answer cost no retry.
+        verify(promptPipeline, times(3)).complete(any(PromptInput.class));
+        verify(scmPort).commitChanges(eq("project"), any(), eq("Add cancel"), eq(List.of(
+                new FileChange("src/ShipmentService.java", FileChange.Action.UPDATE,
+                        "class ShipmentService {\n    void cancel() {}\n}\n"),
+                new FileChange("src/ShipmentController.java", FileChange.Action.UPDATE,
+                        "class ShipmentController {\n    void cancel() {}\n}\n"))));
+    }
+
+    @Test
+    void completionStopsWhenTheCheckRepeatsTheSameGapsAfterTheyWereWorkedOn() {
+        readyIssue("Fix src/Parser.java");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getFileContent("project", "src/Parser.java", "main"))
+                .thenReturn(Optional.of("class Parser {}"));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(reply("""
+                {"summary":"Fix parser","files":[{"path":"src/Parser.java","action":"UPDATE"}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/Parser.java","action":"UPDATE",
+                  "edits":[{"search":"class Parser {}","replace":"class Parser { int x; }"}]}]}
+                """), reply("""
+                {"complete":false,"missing":["Invalid input is not rejected."],"files":[
+                  {"path":"src/Parser.java","action":"UPDATE","instructions":"Reject invalid input"}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/Parser.java","action":"UPDATE",
+                  "edits":[{"search":"int x;","replace":"int x; int y;"}]}]}
+                """), reply("""
+                {"complete":false,"missing":["invalid input is not  rejected"],"files":[
+                  {"path":"src/Parser.java","action":"UPDATE","instructions":"Reject invalid input"}]}
+                """));
+        when(scmPort.createMergeRequest(any(), any(), any(), any(), any(), any()))
+                .thenReturn(new MergeRequestDetails("mr", "12", "project", "Fix", "", "willow/issue-42", "main",
+                        "head", "base", false, "willow", List.of(), "opened", "url"));
+
+        assertThat(serviceWith(FixerProperties.defaults().withMaxCompletionRounds(3)).fixIssue(issueTask()))
+                .isEqualTo(RunStatus.COMPLETED);
+
+        // Plan, step, check, follow-up step, check: the repeated answer ends it below the round limit of 3.
+        verify(promptPipeline, times(5)).complete(any(PromptInput.class));
+        ArgumentCaptor<String> description = ArgumentCaptor.forClass(String.class);
+        verify(scmPort).createMergeRequest(eq("project"), any(), eq("main"), any(), description.capture(), any());
+        assertThat(description.getValue()).contains("**Not complete yet.**", "- invalid input is not  rejected");
+    }
+
+    @Test
+    void completenessCheckOfAnMrRequestDoesNotSeeTheBotsEarlierListsOfMissingItems() {
+        String description = "Closes #42\n\nFix parser\n\n**Not complete yet.** Willow checked these changes "
+                + "against the issue and found this still missing:\n- Parser needs an isValid helper\n\nSummary";
+        MergeRequestDetails botMr = new MergeRequestDetails("id", "7", "project", "Fix parser", description,
+                "willow/issue-42-20261219", "main", "head", "base", false, "willow", List.of(), "opened", "mr-url");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(botMr);
+        when(scmPort.getMergeRequestDiscussions("project", "7")).thenReturn(List.of(
+                new DiscussionThread("discussion", "note", "alice",
+                        "@willow implement missing changes", null, null, false),
+                new DiscussionThread("discussion", "note2", "project_1_bot",
+                        "Committed the requested changes to this merge request.\n\n"
+                                + "Still missing after this change:\n- Stale guess from the last run", null, null, false)));
+        when(scmPort.getIssue("project", "42")).thenReturn(new IssueDetails("i", "42", "project",
+                "Parser rejects null", "## Acceptance Criteria\n- null input throws", "alice",
+                List.of(), "opened", "issue-url"));
+        when(scmPort.getFileContent("project", "src/Parser.java", "willow/issue-42-20261219"))
+                .thenReturn(Optional.of("class Parser {}"));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(reply("""
+                {"summary":"Reject null input","commitMessage":"Reject null input",
+                 "files":[{"path":"src/Parser.java","action":"UPDATE","instructions":"Throw on null"}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/Parser.java","action":"UPDATE",
+                  "edits":[{"search":"class Parser {}","replace":"class Parser { void check() {} }"}]}]}
+                """), reply("""
+                {"complete":true,"missing":[],"files":[]}
+                """));
+
+        assertThat(serviceWith(FixerProperties.defaults()).fixReviewComment(commentTask()))
+                .isEqualTo(RunStatus.COMPLETED);
+
+        ArgumentCaptor<PromptInput> prompts = ArgumentCaptor.forClass(PromptInput.class);
+        verify(promptPipeline, times(3)).complete(prompts.capture());
+        assertThat(prompts.getAllValues().getFirst().forgeContent())
+                .contains("An earlier automatic check listed these items as missing. It may be wrong",
+                        "- Parser needs an isValid helper", "Committed the requested changes")
+                .doesNotContain("Stale guess from the last run");
+        assertThat(prompts.getAllValues().get(2).forgeContent())
+                .contains("@willow implement missing changes", "- null input throws", "Summary")
+                .doesNotContain("isValid helper", "Stale guess from the last run", "Not complete yet");
+    }
+
     private void readyIssue(String description) {
         when(scmPort.getIssue("project", "42")).thenReturn(new IssueDetails(
                 "id", "42", "project", "Fix parser", description, "alice",

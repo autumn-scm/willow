@@ -24,6 +24,7 @@ public final class EditBlockApplier {
     private static final int MAX_EXCERPT_LINES = 12;
     private static final int EXCERPT_LINES_AFTER = 4;
     private static final int EXCERPT_LINE_LENGTH = 160;
+    private static final int MAX_AMBIGUOUS_PLACES = 6;
 
     private EditBlockApplier() {
     }
@@ -40,6 +41,10 @@ public final class EditBlockApplier {
         int number = 0;
         for (EditBlock edit : edits) {
             number++;
+            if (edit.placement() == EditBlock.Placement.AT_END) {
+                text = insertAtEnd(text, edit, number, crlf);
+                continue;
+            }
             if (edit.placement() != EditBlock.Placement.REPLACE) {
                 text = insertNextToAnchor(text, edit, number, crlf);
                 continue;
@@ -50,7 +55,7 @@ public final class EditBlockApplier {
             if (first < 0) {
                 text = applyIgnoringIndentation(text, edit, number, crlf);
             } else if (text.indexOf(search, first + 1) >= 0) {
-                throw ambiguous(number, edit.search());
+                throw ambiguous(number, edit.search(), Lines.of(text), exactMatchLines(text, search));
             } else {
                 text = text.substring(0, first) + replace + text.substring(first + search.length());
             }
@@ -69,7 +74,7 @@ public final class EditBlockApplier {
         }
         List<Integer> matches = matchingStarts(file, wanted);
         if (matches.size() > 1) {
-            throw ambiguous(number, edit.search());
+            throw ambiguous(number, edit.search(), file, matches);
         }
         if (matches.isEmpty()) {
             throw new EditApplyException(divergence(number, edit.search(), file, wanted, "search text"));
@@ -101,6 +106,21 @@ public final class EditBlockApplier {
         return matches;
     }
 
+    /** The line index at which each exact occurrence of {@code search} starts. */
+    private static List<Integer> exactMatchLines(String text, String search) {
+        List<Integer> lines = new ArrayList<>();
+        for (int at = text.indexOf(search); at >= 0; at = text.indexOf(search, at + 1)) {
+            int line = 0;
+            for (int index = 0; index < at; index++) {
+                if (text.charAt(index) == '\n') {
+                    line++;
+                }
+            }
+            lines.add(line);
+        }
+        return lines;
+    }
+
     /** Adds the edit's text on the line after or before its anchor, which must match exactly one place. */
     private static String insertNextToAnchor(String text, EditBlock edit, int number, boolean crlf) {
         Lines file = Lines.of(text);
@@ -110,7 +130,7 @@ public final class EditBlockApplier {
         }
         List<Integer> matches = matchingStarts(file, wanted);
         if (matches.size() > 1) {
-            throw ambiguous(number, edit.search());
+            throw ambiguous(number, edit.search(), file, matches);
         }
         if (matches.isEmpty()) {
             throw new EditApplyException(divergence(number, edit.search(), file, wanted, "anchor"));
@@ -134,6 +154,46 @@ public final class EditBlockApplier {
         return edit.placement() == EditBlock.Placement.INSERT_AFTER
                 ? text.substring(0, file.end(last)) + eol + inserted + text.substring(file.end(last))
                 : text.substring(0, file.start(start)) + inserted + eol + text.substring(file.start(start));
+    }
+
+    /**
+     * Adds the edit's text before the file's last closing-brace line (the end of a Java class or similar), or at
+     * the very end when the file does not end with one. Text given without indentation is indented like the
+     * line above that brace, which is usually the end of the class's last member.
+     */
+    private static String insertAtEnd(String text, EditBlock edit, int number, boolean crlf) {
+        Lines file = Lines.of(text);
+        int last = file.count() - 1;
+        while (last >= 0 && file.line(last).strip().isEmpty()) {
+            last--;
+        }
+        String inserted = edit.replace().replace("\r\n", "\n");
+        while (inserted.endsWith("\n")) {
+            inserted = inserted.substring(0, inserted.length() - 1);
+        }
+        String eol = crlf ? "\r\n" : "\n";
+        if (last < 0 || !file.line(last).strip().equals("}")) {
+            String body = crlf ? toCrlf(inserted) : inserted;
+            return text.isEmpty() || text.endsWith("\n") ? text + body + eol : text + eol + body + eol;
+        }
+        int above = last - 1;
+        while (above >= 0 && file.line(above).strip().isEmpty()) {
+            above--;
+        }
+        String memberIndent = above >= 0 ? indentation(file.line(above)) : "";
+        if (memberIndent.isEmpty() && above >= 0 && file.line(above).strip().endsWith("{")) {
+            memberIndent = "    "; // an empty class body
+        }
+        String firstInserted = inserted.lines().filter(line -> !line.strip().isEmpty()).findFirst().orElse("");
+        if (!memberIndent.isEmpty() && indentation(firstInserted).isEmpty()) {
+            inserted = reindent(inserted, "", memberIndent);
+        }
+        if (crlf) {
+            inserted = toCrlf(inserted);
+        }
+        // A blank line separates the new member from the one above it, unless the class body is empty.
+        String separator = above >= 0 && !file.line(above).strip().endsWith("{") ? eol : "";
+        return text.substring(0, file.start(last)) + separator + inserted + eol + text.substring(file.start(last));
     }
 
     /** The search split into lines; a final line break does not add an empty line. */
@@ -210,10 +270,27 @@ public final class EditBlockApplier {
                 + "code, use \"insertAfter\" with one line that exists in the file instead.");
     }
 
-    private static EditApplyException ambiguous(int number, String search) {
-        return new EditApplyException("Edit " + number + ": the search text matches more than one place "
-                + "(starts with \"" + preview(search) + "\"). Include more surrounding lines "
-                + "so that it is unique.");
+    /**
+     * Names the places the search matches and the line after each, so a retry can pick a line that is unique (such
+     * as a method signature) instead of guessing more context.
+     */
+    private static EditApplyException ambiguous(int number, String search, Lines file, List<Integer> matches) {
+        StringBuilder places = new StringBuilder();
+        int shown = 0;
+        for (int start : matches) {
+            if (shown++ == MAX_AMBIGUOUS_PLACES) {
+                places.append("\n(").append(matches.size() - MAX_AMBIGUOUS_PLACES).append(" more)");
+                break;
+            }
+            int next = start + searchLines(search).size();
+            places.append("\n- line ").append(start + 1)
+                    .append(next < file.count() ? ", followed by \"" + preview(file.line(next)) + "\"" : "");
+        }
+        return new EditApplyException("Edit " + number + ": the search text matches " + matches.size()
+                + " places (starts with \"" + preview(search) + "\"):" + places
+                + "\nUse a line that occurs only once, such as a method signature, or include more surrounding "
+                + "lines. To add a new method or test at the end of the class, use {\"insertAtEnd\": true, "
+                + "\"insert\": \"...\"} instead.");
     }
 
     private static String toCrlf(String value) {

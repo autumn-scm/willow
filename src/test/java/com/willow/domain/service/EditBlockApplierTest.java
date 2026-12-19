@@ -35,7 +35,11 @@ class EditBlockApplierTest {
     void rejectsSearchTextThatMatchesMoreThanOnePlace() {
         assertThatThrownBy(() -> EditBlockApplier.apply(FILE, List.of(new EditBlock("() {}", "() { }"))))
                 .isInstanceOf(EditApplyException.class)
-                .hasMessageContaining("more than one place");
+                .hasMessageContaining("matches 2 places")
+                // Each place is named with the line after it, so the retry can pick a unique line.
+                .hasMessageContaining("- line 2, followed by \"void reset() {}\"")
+                .hasMessageContaining("- line 3, followed by \"}\"")
+                .hasMessageContaining("insertAtEnd");
     }
 
     @Test
@@ -105,10 +109,10 @@ class EditBlockApplierTest {
 
         assertThatThrownBy(() -> EditBlockApplier.apply(file, List.of(new EditBlock("run();", "go();"))))
                 .isInstanceOf(EditApplyException.class)
-                .hasMessageContaining("more than one place");
+                .hasMessageContaining("places");
         assertThatThrownBy(() -> EditBlockApplier.apply(file, List.of(new EditBlock("  run();", "go();"))))
                 .isInstanceOf(EditApplyException.class)
-                .hasMessageContaining("more than one place");
+                .hasMessageContaining("places");
     }
 
     @Test
@@ -189,7 +193,7 @@ class EditBlockApplierTest {
                 .isInstanceOf(EditApplyException.class).hasMessageContaining("not found");
         assertThatThrownBy(() -> EditBlockApplier.apply(CONTROLLER.replace("service.cancel(id);", "}"),
                 List.of(EditBlock.insertAfter("}", "x();"))))
-                .isInstanceOf(EditApplyException.class).hasMessageContaining("more than one place");
+                .isInstanceOf(EditApplyException.class).hasMessageContaining("places");
         assertThatThrownBy(() -> EditBlock.insertAfter("service.cancel(id);", "  "))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("text to insert");
     }
@@ -204,5 +208,30 @@ class EditBlockApplierTest {
                 .hasMessageContaining("search line 2 (\"@PostMapping(\"/{id}/events\")\")")
                 .hasMessageContaining("The file reads there:\nclass Web {\n    @PostMapping(\"/{id}/cancel\")\n"
                         + "    public void cancel(Long id) {");
+    }
+
+    @Test
+    void insertAtEndAddsAMemberBeforeTheClosingBraceOfTheClass() {
+        String result = EditBlockApplier.apply(FILE, List.of(EditBlock.insertAtEnd("@Test\nvoid added() {}")));
+
+        assertThat(result).isEqualTo("class Parser {\n    void parse() {}\n    void reset() {}\n\n"
+                + "    @Test\n    void added() {}\n}\n");
+    }
+
+    @Test
+    void insertAtEndKeepsGivenIndentationAndWorksOnEmptyClassesAndWindowsLineEndings() {
+        assertThat(EditBlockApplier.apply("class Empty {\n}\n",
+                List.of(EditBlock.insertAtEnd("void added() {}"))))
+                .isEqualTo("class Empty {\n    void added() {}\n}\n");
+        assertThat(EditBlockApplier.apply(FILE.replace("\n", "\r\n"),
+                List.of(EditBlock.insertAtEnd("  void added() {}\n"))))
+                .isEqualTo("class Parser {\r\n    void parse() {}\r\n    void reset() {}\r\n\r\n"
+                        + "  void added() {}\r\n}\r\n");
+    }
+
+    @Test
+    void insertAtEndAppendsToAFileThatDoesNotEndWithABrace() {
+        assertThat(EditBlockApplier.apply("a=1\n", List.of(EditBlock.insertAtEnd("b=2"))))
+                .isEqualTo("a=1\nb=2\n");
     }
 }

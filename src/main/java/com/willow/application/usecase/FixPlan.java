@@ -39,7 +39,16 @@ record FixPlan(String summary,
 
     record PlannedFile(String path, FileChange.Action action, String module, String instructions) {}
 
-    /** Files generated together: those the planner put in one module, otherwise one file per step. */
+    /**
+     * Most files one generation step is given. A model asked for many files in one answer tends to answer for a
+     * few of them only, and every file it skips has to be asked for again.
+     */
+    static final int MAX_FILES_PER_STEP = 3;
+
+    /**
+     * Files generated together: those the planner put in one module, otherwise one file per step. A module with
+     * more than {@link #MAX_FILES_PER_STEP} files is cut into steps of at most that many, in plan order.
+     */
     List<List<PlannedFile>> steps() {
         Map<String, List<PlannedFile>> grouped = new LinkedHashMap<>();
         for (PlannedFile file : files) {
@@ -47,6 +56,12 @@ record FixPlan(String summary,
                     : "module:" + file.module().strip().toLowerCase(java.util.Locale.ROOT);
             grouped.computeIfAbsent(key, ignored -> new ArrayList<>()).add(file);
         }
-        return List.copyOf(grouped.values());
+        List<List<PlannedFile>> steps = new ArrayList<>();
+        for (List<PlannedFile> group : grouped.values()) {
+            for (int start = 0; start < group.size(); start += MAX_FILES_PER_STEP) {
+                steps.add(List.copyOf(group.subList(start, Math.min(group.size(), start + MAX_FILES_PER_STEP))));
+            }
+        }
+        return List.copyOf(steps);
     }
 }
