@@ -21,6 +21,9 @@ public final class EditBlockApplier {
     /** Message of the exception raised when edits leave the text as it was. */
     public static final String NO_CHANGE_MESSAGE = "The edits do not change the file";
     private static final int PREVIEW_LENGTH = 80;
+    private static final int MAX_EXCERPT_LINES = 12;
+    private static final int EXCERPT_LINES_AFTER = 4;
+    private static final int EXCERPT_LINE_LENGTH = 160;
 
     private EditBlockApplier() {
     }
@@ -37,6 +40,10 @@ public final class EditBlockApplier {
         int number = 0;
         for (EditBlock edit : edits) {
             number++;
+            if (edit.placement() != EditBlock.Placement.REPLACE) {
+                text = insertNextToAnchor(text, edit, number, crlf);
+                continue;
+            }
             String search = crlf ? toCrlf(edit.search()) : edit.search();
             String replace = crlf ? toCrlf(edit.replace()) : edit.replace();
             int first = text.indexOf(search);
@@ -60,21 +67,12 @@ public final class EditBlockApplier {
         if (wanted.isEmpty() || wanted.stream().allMatch(line -> line.strip().isEmpty())) {
             throw notFound(number, edit.search());
         }
-        List<Integer> matches = new ArrayList<>();
-        for (int start = 0; start + wanted.size() <= file.count(); start++) {
-            boolean same = true;
-            for (int offset = 0; offset < wanted.size() && same; offset++) {
-                same = file.line(start + offset).strip().equals(wanted.get(offset).strip());
-            }
-            if (same) {
-                matches.add(start);
-            }
-        }
+        List<Integer> matches = matchingStarts(file, wanted);
         if (matches.size() > 1) {
             throw ambiguous(number, edit.search());
         }
         if (matches.isEmpty()) {
-            throw new EditApplyException(divergence(number, edit.search(), file, wanted));
+            throw new EditApplyException(divergence(number, edit.search(), file, wanted, "search text"));
         }
         int start = matches.getFirst();
         int last = start + wanted.size() - 1;
@@ -86,6 +84,56 @@ public final class EditBlockApplier {
             replacement = toCrlf(replacement);
         }
         return text.substring(0, file.start(start)) + replacement + text.substring(file.end(last));
+    }
+
+    /** Lines at which all of {@code wanted} follow one another, ignoring indentation and trailing whitespace. */
+    private static List<Integer> matchingStarts(Lines file, List<String> wanted) {
+        List<Integer> matches = new ArrayList<>();
+        for (int start = 0; start + wanted.size() <= file.count(); start++) {
+            boolean same = true;
+            for (int offset = 0; offset < wanted.size() && same; offset++) {
+                same = file.line(start + offset).strip().equals(wanted.get(offset).strip());
+            }
+            if (same) {
+                matches.add(start);
+            }
+        }
+        return matches;
+    }
+
+    /** Adds the edit's text on the line after or before its anchor, which must match exactly one place. */
+    private static String insertNextToAnchor(String text, EditBlock edit, int number, boolean crlf) {
+        Lines file = Lines.of(text);
+        List<String> wanted = searchLines(edit.search());
+        if (wanted.isEmpty() || wanted.stream().allMatch(line -> line.strip().isEmpty())) {
+            throw notFound(number, edit.search());
+        }
+        List<Integer> matches = matchingStarts(file, wanted);
+        if (matches.size() > 1) {
+            throw ambiguous(number, edit.search());
+        }
+        if (matches.isEmpty()) {
+            throw new EditApplyException(divergence(number, edit.search(), file, wanted, "anchor"));
+        }
+        int start = matches.getFirst();
+        int last = start + wanted.size() - 1;
+        String inserted = edit.replace().replace("\r\n", "\n");
+        // Text given without indentation takes the anchor's; text that already has some is taken as it is.
+        String anchorIndent = indentation(file.line(start));
+        String firstInserted = inserted.lines().filter(line -> !line.strip().isEmpty()).findFirst().orElse("");
+        if (!anchorIndent.isEmpty() && indentation(firstInserted).isEmpty()) {
+            inserted = reindent(inserted, "", anchorIndent);
+        }
+        while (inserted.endsWith("\n")) {
+            inserted = inserted.substring(0, inserted.length() - 1);
+        }
+        String eol = crlf ? "\r\n" : "\n";
+        if (crlf) {
+            inserted = toCrlf(inserted);
+        }
+        return edit.placement() == EditBlock.Placement.INSERT_AFTER
+                ? text.substring(0, file.end(last)) + eol + inserted + text.substring(file.end(last))
+                : text.substring(0, file.start(start)) + inserted + eol + text.substring(file.start(start));
     }
 
     /** The search split into lines; a final line break does not add an empty line. */
@@ -120,7 +168,7 @@ public final class EditBlockApplier {
     }
 
     /** Names the first search line that differs from the file, at the place where the search matches furthest. */
-    private static String divergence(int number, String search, Lines file, List<String> wanted) {
+    private static String divergence(int number, String search, Lines file, List<String> wanted, String what) {
         String firstWanted = wanted.getFirst().strip();
         int bestStart = -1;
         int bestLength = 0;
@@ -143,10 +191,17 @@ public final class EditBlockApplier {
         }
         int differing = bestStart + bestLength;
         String actual = differing < file.count() ? "\"" + preview(file.line(differing)) + "\"" : "the end of the file";
-        return "Edit " + number + ": the search text was not found. Its first " + bestLength + " line(s) match the "
-                + "file from line " + (bestStart + 1) + ", but search line " + (bestLength + 1) + " (\""
+        StringBuilder excerpt = new StringBuilder();
+        int shownEnd = Math.min(file.count(), Math.min(bestStart + MAX_EXCERPT_LINES, differing + EXCERPT_LINES_AFTER));
+        for (int line = bestStart; line < shownEnd; line++) {
+            excerpt.append('\n').append(preview(file.line(line), EXCERPT_LINE_LENGTH));
+        }
+        return "Edit " + number + ": the " + what + " was not found. Its first " + bestLength + " line(s) match the "
+                + "file from line " + (bestStart + 1) + ", but " + (what.equals("anchor") ? "anchor" : "search")
+                + " line " + (bestLength + 1) + " (\""
                 + preview(wanted.get(bestLength)) + "\") differs from file line " + (differing + 1) + " ("
-                + actual + "). Copy the text exactly from the current file.";
+                + actual + "). Copy the text exactly from the current file. The file reads there:" + excerpt
+                + "\n(end of excerpt)";
     }
 
     private static EditApplyException notFound(int number, String search) {
@@ -165,8 +220,13 @@ public final class EditBlockApplier {
     }
 
     private static String preview(String value) {
-        String firstLine = value.lines().findFirst().orElse("").strip();
-        return firstLine.length() > PREVIEW_LENGTH ? firstLine.substring(0, PREVIEW_LENGTH) + "..." : firstLine;
+        return preview(value, PREVIEW_LENGTH);
+    }
+
+    private static String preview(String value, int maxLength) {
+        String firstLine = value.lines().findFirst().orElse("").stripTrailing();
+        firstLine = maxLength == PREVIEW_LENGTH ? firstLine.strip() : firstLine;
+        return firstLine.length() > maxLength ? firstLine.substring(0, maxLength) + "..." : firstLine;
     }
 
     /** A text cut into lines, remembering where each line starts and ends (without its line break). */

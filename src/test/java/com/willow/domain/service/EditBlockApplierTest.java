@@ -142,4 +142,67 @@ class EditBlockApplierTest {
     void editBlockRequiresSearchText() {
         assertThatThrownBy(() -> new EditBlock("", "x")).isInstanceOf(IllegalArgumentException.class);
     }
+
+    private static final String CONTROLLER = "class Web {\n"
+            + "    @PostMapping(\"/{id}/cancel\")\n"
+            + "    public void cancel(Long id) {\n"
+            + "        service.cancel(id);\n"
+            + "    }\n"
+            + "}\n";
+
+    @Test
+    void insertAfterAndBeforeAddLinesNextToAOneLineAnchorWithoutTouchingAnythingElse() {
+        String result = EditBlockApplier.apply(CONTROLLER, List.of(
+                EditBlock.insertAfter("service.cancel(id);", "log.info(\"cancelled\");"),
+                EditBlock.insertBefore("@PostMapping(\"/{id}/cancel\")",
+                        "@PostMapping(\"/{id}/deactivate\")\npublic void deactivate(Long id) {}\n")));
+
+        assertThat(result).isEqualTo("class Web {\n"
+                + "    @PostMapping(\"/{id}/deactivate\")\n"
+                + "    public void deactivate(Long id) {}\n"
+                + "    @PostMapping(\"/{id}/cancel\")\n"
+                + "    public void cancel(Long id) {\n"
+                + "        service.cancel(id);\n"
+                + "        log.info(\"cancelled\");\n"
+                + "    }\n"
+                + "}\n");
+    }
+
+    @Test
+    void insertKeepsTextThatAlreadyHasIndentationAndFollowsCrlfFiles() {
+        String result = EditBlockApplier.apply(CONTROLLER.replace("\n", "\r\n"), List.of(
+                EditBlock.insertAfter("public void cancel(Long id) {", "        run();\n")));
+
+        assertThat(result).isEqualTo(("class Web {\n"
+                + "    @PostMapping(\"/{id}/cancel\")\n"
+                + "    public void cancel(Long id) {\n"
+                + "        run();\n"
+                + "        service.cancel(id);\n"
+                + "    }\n"
+                + "}\n").replace("\n", "\r\n"));
+    }
+
+    @Test
+    void insertAnchorThatIsMissingOrNotUniqueIsRejected() {
+        assertThatThrownBy(() -> EditBlockApplier.apply(CONTROLLER,
+                List.of(EditBlock.insertAfter("void nothing()", "x();"))))
+                .isInstanceOf(EditApplyException.class).hasMessageContaining("not found");
+        assertThatThrownBy(() -> EditBlockApplier.apply(CONTROLLER.replace("service.cancel(id);", "}"),
+                List.of(EditBlock.insertAfter("}", "x();"))))
+                .isInstanceOf(EditApplyException.class).hasMessageContaining("more than one place");
+        assertThatThrownBy(() -> EditBlock.insertAfter("service.cancel(id);", "  "))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("text to insert");
+    }
+
+    @Test
+    void failureShowsWhatTheFileReallyHasWhereTheSearchDiverges() {
+        // The model guessed that an "events" endpoint follows the first lines; the file has "cancel" there.
+        assertThatThrownBy(() -> EditBlockApplier.apply(CONTROLLER, List.of(new EditBlock(
+                "class Web {\n@PostMapping(\"/{id}/events\")", "x"))))
+                .isInstanceOf(EditApplyException.class)
+                .hasMessageContaining("Its first 1 line(s) match the file from line 1")
+                .hasMessageContaining("search line 2 (\"@PostMapping(\"/{id}/events\")\")")
+                .hasMessageContaining("The file reads there:\nclass Web {\n    @PostMapping(\"/{id}/cancel\")\n"
+                        + "    public void cancel(Long id) {");
+    }
 }

@@ -1368,6 +1368,33 @@ class FixerServiceTest {
     }
 
     @Test
+    void stepCanAddCodeWithInsertAfterAndInsertBeforeUsingOneExistingLine() {
+        readyIssue("Fix src/Controller.java");
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getFileContent("project", "src/Controller.java", "main"))
+                .thenReturn(Optional.of("class Controller {\n    void cancel() {}\n}\n"));
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(reply("""
+                {"summary":"Add deactivate","files":[{"path":"src/Controller.java","action":"UPDATE"}]}
+                """), reply("""
+                {"changes":[{"filePath":"src/Controller.java","action":"UPDATE","edits":[
+                  {"insertAfter":"void cancel() {}","insert":"void deactivate() {}"},
+                  {"insertBefore":"void cancel() {}","text":"// lifecycle"}]}]}
+                """));
+        when(scmPort.createMergeRequest(any(), any(), any(), any(), any(), any()))
+                .thenReturn(new MergeRequestDetails("mr", "12", "project", "Fix", "", "willow/issue-42", "main",
+                        "head", "base", false, "willow", List.of(), "opened", "url"));
+
+        assertThat(service.fixIssue(issueTask())).isEqualTo(RunStatus.COMPLETED);
+
+        ArgumentCaptor<PromptInput> prompts = ArgumentCaptor.forClass(PromptInput.class);
+        verify(promptPipeline, times(2)).complete(prompts.capture());
+        assertThat(prompts.getAllValues().get(1).systemInstructions()).contains("insertAfter", "insertBefore");
+        verify(scmPort).commitChanges(eq("project"), any(), any(), eq(List.of(new FileChange(
+                "src/Controller.java", FileChange.Action.UPDATE,
+                "class Controller {\n    // lifecycle\n    void cancel() {}\n    void deactivate() {}\n}\n"))));
+    }
+
+    @Test
     void runFailsClearlyWhenTheOnlyPlannedFileKeepsGettingNoOpEdits() {
         readyIssue("Fix src/Parser.java");
         when(rulesLoader.load("project")).thenReturn(context());

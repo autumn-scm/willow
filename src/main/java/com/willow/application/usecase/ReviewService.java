@@ -175,7 +175,10 @@ public class ReviewService implements WebhookTaskHandler {
                 task.projectId(), task.targetIid(), diffs.size(), risk);
 
         String acceptanceCriteria = injectionGuard.neutralize(
-                syncTrackerAndGetAcceptance(task, mr), task.projectId());
+                combineCriteria(syncTrackerAndGetAcceptance(task, mr),
+                        linkedIssueCriteria(task, mr, rules.triage().acceptanceCriteriaHeading())),
+                task.projectId());
+        String evidence = buildEvidence(diffs, allDiffs.size() - diffs.size());
         String title = injectionGuard.neutralize(mr.title(), task.projectId());
         boolean summaryUpdated = addOrRefreshSummary(task, mr, title, diffs, context, acceptanceCriteria);
 
@@ -202,7 +205,7 @@ public class ReviewService implements WebhookTaskHandler {
                     UseCaseType.MR_REVIEW,
                     reviewInstructions(rules.review().maxInlineComments()),
                     "merge_request_diff",
-                    buildReviewContent(title, diffs, acceptanceCriteria),
+                    buildReviewContent(title, diffs, acceptanceCriteria, evidence),
                     task.projectId(),
                     context.agentsMd(),
                     true,
@@ -238,6 +241,87 @@ public class ReviewService implements WebhookTaskHandler {
         var workItem = trackerPort.findWorkItemByKey(workItemKey);
         workItem.ifPresent(found -> trackerPort.linkMergeRequest(workItemKey, mr.webUrl(), mr.title()));
         return workItem.map(found -> valueOrEmpty(found.acceptanceCriteria())).orElse("");
+    }
+
+    private static final Pattern CLOSING_REFERENCE = Pattern.compile(
+            "(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#(\\d+)");
+    private static final int MAX_LINKED_ISSUES = 3;
+    private static final int MAX_LINKED_CRITERIA_CHARS = 3000;
+
+    /** Acceptance criteria of GitLab issues the MR closes ("Closes #12"); best effort, never fails the review. */
+    private String linkedIssueCriteria(WebhookTask task, MergeRequestDetails mr, String heading) {
+        Set<String> iids = new LinkedHashSet<>();
+        for (String text : new String[] {mr.title(), mr.description()}) {
+            if (text == null) {
+                continue;
+            }
+            Matcher matcher = CLOSING_REFERENCE.matcher(text);
+            while (matcher.find() && iids.size() < MAX_LINKED_ISSUES) {
+                iids.add(matcher.group(1));
+            }
+        }
+        StringBuilder criteria = new StringBuilder();
+        for (String iid : iids) {
+            try {
+                var issue = scmPort.getIssue(task.projectId(), iid);
+                String text = acceptanceSection(valueOrEmpty(issue.description()), heading);
+                if (text.isBlank()) {
+                    text = valueOrEmpty(issue.description()).trim();
+                }
+                if (text.length() > MAX_LINKED_CRITERIA_CHARS) {
+                    text = text.substring(0, MAX_LINKED_CRITERIA_CHARS);
+                }
+                if (!text.isBlank()) {
+                    criteria.append("Issue #").append(iid).append(": ").append(valueOrEmpty(issue.title()))
+                            .append('\n').append(text).append("\n\n");
+                }
+            } catch (RuntimeException exception) {
+                LOGGER.warn("Linked issue #{} unavailable for MR review: projectId={}, mr=!{}",
+                        iid, task.projectId(), task.targetIid());
+            }
+        }
+        return criteria.toString().trim();
+    }
+
+    private static String acceptanceSection(String description, String heading) {
+        if (heading == null || heading.isBlank()) {
+            return "";
+        }
+        int start = description.toLowerCase(Locale.ROOT).indexOf(heading.toLowerCase(Locale.ROOT));
+        if (start < 0) {
+            return "";
+        }
+        int contentStart = start + heading.length();
+        Matcher next = Pattern.compile("(?m)^#{1,6}\\s+").matcher(description);
+        return (next.find(contentStart)
+                ? description.substring(contentStart, next.start())
+                : description.substring(contentStart)).trim();
+    }
+
+    private static String combineCriteria(String tracker, String linkedIssues) {
+        if (tracker == null || tracker.isBlank()) {
+            return valueOrEmpty(linkedIssues);
+        }
+        if (linkedIssues == null || linkedIssues.isBlank()) {
+            return tracker;
+        }
+        return tracker + "\n\n" + linkedIssues;
+    }
+
+    /** Deterministic facts about the change that a reviewer can check the criteria against. */
+    private static String buildEvidence(List<DiffFile> diffs, int excludedFiles) {
+        List<String> tests = diffs.stream().map(ReviewService::filePath)
+                .filter(path -> path.matches("(?i).*(^|/)(test|tests|__tests__)/.*|.*(Test|Tests|IT|Spec)\\.[a-z]+$|.*\\.(test|spec)\\.[a-z]+$"))
+                .toList();
+        int additions = diffs.stream().mapToInt(diffFile -> diffFile.additions()).sum();
+        int deletions = diffs.stream().mapToInt(diffFile -> diffFile.additions()).sum();
+        StringBuilder evidence = new StringBuilder();
+        evidence.append("Changed files: ").append(diffs.size()).append(" (+").append(additions)
+                .append(" -").append(deletions).append("), excluded from review: ").append(excludedFiles).append('\n');
+        evidence.append(tests.isEmpty()
+                ? "Test files changed: none\n"
+                : "Test files changed: " + String.join(", ", tests) + "\n");
+        return evidence.toString();
     }
 
     private String firstKey(String... texts) {
@@ -386,10 +470,12 @@ public class ReviewService implements WebhookTaskHandler {
 
     private static String buildReviewContent(String title,
                                               List<DiffFile> diffs,
-                                              String acceptanceCriteria) {
+                                              String acceptanceCriteria,
+                                              String evidence) {
         StringBuilder content = new StringBuilder();
         content.append("Merge request: ").append(title).append('\n');
         content.append("Acceptance criteria:\n").append(valueOrEmpty(acceptanceCriteria)).append('\n');
+        content.append("Evidence:\n").append(valueOrEmpty(evidence)).append('\n');
         for (DiffFile diff : diffs) {
             content.append("\n<diff file=\"").append(escapeAttribute(filePath(diff))).append("\">\n")
                     .append(numberedUnifiedDiff(diff.unifiedDiff()))
@@ -441,7 +527,10 @@ public class ReviewService implements WebhookTaskHandler {
                 Each finding must contain filePath, newLine, severity (WARN or BUG), confidence (0.0 to 1.0),
                 and comment. The diff lines are annotated with absolute "[new line N]" markers; set newLine
                 to the exact N on the added line that the comment discusses. Never estimate or offset line numbers.
-                Focus on concrete bugs, security issues, and acceptance-criteria gaps.
+                Focus on concrete bugs, security issues, and acceptance-criteria gaps: check each listed
+                criterion against the diff and the evidence (for example, behaviour changed without any test
+                file changed), and comment on the line where a criterion is violated or left unmet.
+                Do not claim a criterion is unmet when the diff simply does not show the relevant code.
                 Do not repeat style-only comments or findings already proven wrong by the diff.
                 Maximum %d findings may be returned.
                 """.formatted(Math.max(0, maxComments));

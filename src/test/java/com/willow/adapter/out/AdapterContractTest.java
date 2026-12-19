@@ -366,11 +366,11 @@ class AdapterContractTest {
                 Map.of(
                         "triage", new ModelRoutingProperties.Route("local-ollama", "local-model", 0, 0, null, null),
                         "review-standard", new ModelRoutingProperties.Route(
-                                "corporate-gateway", "coding-model", 0.0009, 0.0028, null, null),
+                                "corporate-gateway", "coding-model", 0.9, 2.8, null, null),
                         "summary", new ModelRoutingProperties.Route(
                                 "local-ollama", "local-model", 0, 0, null, null),
                         "fixing", new ModelRoutingProperties.Route(
-                                "corporate-gateway", "strong-coding-model", 0.0028, 0.0138, "low", null)));
+                                "corporate-gateway", "strong-coding-model", 2.8, 13.8, "low", null)));
     }
 
     private CapturedRequest request(String method, String path) {

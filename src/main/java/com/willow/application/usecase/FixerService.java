@@ -75,8 +75,10 @@ public class FixerService {
             {"search": "...", "replace": "..."} objects applied in order. Each "search" is text copied exactly
             from the current file that occurs there exactly once; it is replaced by "replace". Keep each
             "search" short: one to four consecutive lines, copied character for character. Never abbreviate
-            it with "..." or skip lines inside it. To insert code, search for one line next to the place and
-            repeat that line in "replace". Never resend a whole existing file. DELETE needs no content.
+            it with "..." or skip lines inside it. To ADD code (a method, endpoint, field, import or test),
+            do not use "search": give {"insertAfter": "<one existing line, copied exactly>", "insert": "<the
+            new lines>"} or {"insertBefore": "...", "insert": "..."}; the new lines are added next to that line
+            and nothing else changes. Never resend a whole existing file. DELETE needs no content.
             Inside JSON strings, escape every double quote as \\" and every line break as \\n.
             Change only the files assigned to this step. If an assigned file already does what the plan needs,
             do not invent an edit: list it under "unchanged" as {"filePath": "...", "reason": "..."} instead.
@@ -1088,10 +1090,26 @@ public class FixerService {
                 }
                 List<EditBlock> edits = new ArrayList<>();
                 for (JsonNode edit : editsNode) {
+                    String after = textValue(edit, "insertAfter");
+                    String before = textValue(edit, "insertBefore");
+                    if (after != null || before != null) {
+                        String inserted = textValue(edit, "insert") != null
+                                ? textValue(edit, "insert") : textValue(edit, "text");
+                        String anchor = after != null ? after : before;
+                        if (anchor.isBlank() || inserted == null || inserted.isBlank()) {
+                            throw new ModelOutputRejectedException("Every insert for " + path
+                                    + " needs an existing line in \"insertAfter\" or \"insertBefore\" and the "
+                                    + "text to add in \"insert\"");
+                        }
+                        edits.add(after != null ? EditBlock.insertAfter(anchor, inserted)
+                                : EditBlock.insertBefore(anchor, inserted));
+                        continue;
+                    }
                     String search = textValue(edit, "search");
                     if (search == null || search.isEmpty()) {
                         throw new ModelOutputRejectedException("Every edit for " + path
-                                + " needs non-empty \"search\" text and a \"replace\" text");
+                                + " needs non-empty \"search\" text and a \"replace\" text, or an "
+                                + "\"insertAfter\" / \"insertBefore\" line with \"insert\" text");
                     }
                     String replace = textValue(edit, "replace");
                     edits.add(new EditBlock(search, replace == null ? "" : replace));

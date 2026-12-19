@@ -9,6 +9,7 @@ import com.willow.application.service.PromptPipeline;
 import com.willow.application.service.RulesLoaderService;
 import com.willow.application.service.WebhookTask;
 import com.willow.domain.model.DiffFile;
+import com.willow.domain.model.IssueDetails;
 import com.willow.domain.model.MergeRequestDetails;
 import com.willow.domain.model.RunStatus;
 import com.willow.domain.model.UseCaseType;
@@ -241,6 +242,33 @@ class ReviewServiceTest {
         verify(scmPort).postMergeRequestComment("project", "7",
                 "Team Helper was not able to complete the merge request review due to: "
                         + "Local Ollama unavailable");
+    }
+
+    @Test
+    void reviewPromptCarriesLinkedIssueCriteriaAndTestEvidence() {
+        MergeRequestDetails mr = new MergeRequestDetails(
+                "id", "7", "project", "Improve App", "Closes #12\n\n<!-- team-helper-summary -->",
+                "feature", "main", "head", "base", false, "author",
+                List.of(), "opened", "url");
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr);
+        DiffFile diff = new DiffFile("src/App.java", "src/App.java", false, false, false,
+                "@@ -1 +1,2 @@\n+class App {}", 1, 0);
+        when(scmPort.getMergeRequestDiffs("project", "7")).thenReturn(List.of(diff));
+        when(scmPort.getIssue("project", "12")).thenReturn(new IssueDetails(
+                "1", "12", "project", "Add App", "Intro\n\n## Acceptance Criteria\n- App exists\n\n## Notes\nx",
+                "author", List.of(), "opened", "url"));
+        when(rulesLoader.load("project")).thenReturn(context(rulesWithReviewAndDiff(diff)));
+        when(trackerPort.isEnabled()).thenReturn(false);
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
+                new ModelResponse("[]", "test", "review", 1, 1, 0, 1));
+
+        assertThat(service.handle(task())).isEqualTo(RunStatus.COMPLETED);
+
+        ArgumentCaptor<PromptInput> prompt = ArgumentCaptor.forClass(PromptInput.class);
+        verify(promptPipeline).complete(prompt.capture());
+        assertThat(prompt.getValue().forgeContent())
+                .contains("Issue #12: Add App", "- App exists", "Test files changed: none")
+                .doesNotContain("x\n");
     }
 
     private RepositoryRules rulesWithReviewAndDiff(DiffFile diff) {
