@@ -293,12 +293,15 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
         String mrIid = event.pipelineMergeRequestIid();
         String pipelineId = event.pipelineId();
         String pipelineRef = event.pipelineRef();
-        if (!"failed".equals(event.pipelineStatus()) || pipelineId == null
+        // A finished pipeline, passed or failed, updates the evidence block; only a failed one is analysed.
+        if (!("failed".equals(event.pipelineStatus()) || "success".equals(event.pipelineStatus()))
+                || pipelineId == null
                 || (mrIid == null && (pipelineRef == null || pipelineRef.isBlank()))) {
             return List.of();
         }
         Map<String, String> attributes = new LinkedHashMap<>();
         attributes.put("pipelineId", pipelineId);
+        attributes.put("pipelineStatus", event.pipelineStatus());
         if (mrIid != null) {
             attributes.put("mergeRequestIid", mrIid);
         }

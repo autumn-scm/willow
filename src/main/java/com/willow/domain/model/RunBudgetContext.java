@@ -19,6 +19,7 @@ public final class RunBudgetContext {
     private final double maxCostEurPerJob;
     private final long maxDurationNanos;
     private final long deadlineNanos;
+    private final long startNanos = System.nanoTime();
     private final Set<String> modelsUsed = new LinkedHashSet<>();
     private int tokensInput;
     private int tokensOutput;
@@ -206,6 +207,11 @@ public final class RunBudgetContext {
 
     public long remainingNanos() {
         return Math.max(0, deadlineNanos - System.nanoTime());
+    }
+
+    /** Wall-clock time since the run started. */
+    public long elapsedMillis() {
+        return (System.nanoTime() - startNanos) / 1_000_000;
     }
 
     public long maxDurationMillis() {

@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.willow.application.port.out.PipelineFixAttemptPort;
 import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
+import com.willow.application.service.EvidenceService;
 import com.willow.application.service.GuardrailsService;
 import com.willow.application.service.BotIdentity;
 import com.willow.application.service.PromptInjectionGuard;
@@ -121,6 +122,7 @@ public class FixerService {
     private final FixerProperties settings;
     private final FixPlanner planner;
     private final ConventionChecker conventionChecker = new ConventionChecker();
+    private final EvidenceService evidence;
 
     @Autowired
     public FixerService(ScmPort scmPort,
@@ -190,6 +192,17 @@ public class FixerService {
         this.settings = Objects.requireNonNull(settings, "settings must not be null");
         this.planner = new FixPlanner(scmPort, promptPipeline, objectMapper, settings);
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        this.evidence = new EvidenceService(scmPort, botIdentity);
+    }
+
+    /** Sets the evidence block of a merge request Willow already opened, after Willow committed to it again. */
+    private void refreshRunEvidence(String projectId, MergeRequestDetails mr) {
+        try {
+            scmPort.updateMergeRequest(projectId, mr.iid(), evidence.withRunEvidence(mr.description()),
+                    List.of(), List.of());
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Could not update the evidence block: projectId={}, mr=!{}", projectId, mr.iid(), exception);
+        }
     }
 
     public RunStatus fixIssue(WebhookTask task) {
@@ -249,7 +262,7 @@ public class FixerService {
                 + BRANCH_TIMESTAMP.format(clock.instant()));
         scmPort.createBranch(task.projectId(), branchName, context.defaultBranch());
         scmPort.commitChanges(task.projectId(), branchName, patch.commitMessage(), patch.changes());
-        String mrDescription = "Closes #" + issue.iid() + "\n\n" + patch.mrSummary();
+        String mrDescription = evidence.withRunEvidence("Closes #" + issue.iid() + "\n\n" + patch.mrSummary());
         MergeRequestDetails createdMr = scmPort.createMergeRequest(task.projectId(), branchName,
                 context.defaultBranch(), mergeRequestTitle(plan), mrDescription,
                 List.of(botIdentity.label("automated")));
@@ -1065,6 +1078,7 @@ public class FixerService {
                 : patch.explanation();
         if (ownBranch) {
             recordProposal(mr.iid());
+            refreshRunEvidence(task.projectId(), mr);
             scmPort.replyToDiscussion(task.projectId(), task.targetIid(), discussionId,
                     "Committed the requested change to this merge request: " + explanation);
             LOGGER.info("Comment fix committed to the bot's own MR: projectId={}, mr=!{}, file={}, branch={}",
@@ -1077,7 +1091,8 @@ public class FixerService {
                         branchName,
                         mr.sourceBranch(),
                         "Review fix for !" + mr.iid(),
-                        "Proposed fix for a review discussion on !" + mr.iid() + ".\n\n" + explanation,
+                        evidence.withRunEvidence(
+                                "Proposed fix for a review discussion on !" + mr.iid() + ".\n\n" + explanation),
                         List.of(botIdentity.label("automated")))
                 : existingProposal;
         recordProposal(proposal.iid());
@@ -1149,7 +1164,8 @@ public class FixerService {
         String reply;
         if (ownBranch) {
             scmPort.updateMergeRequest(projectId, mr.iid(),
-                    updatedIncompleteSection(valueOrEmpty(mr.description()), implemented.missing()),
+                    evidence.withRunEvidence(
+                            updatedIncompleteSection(valueOrEmpty(mr.description()), implemented.missing())),
                     List.of(), List.of());
             recordProposal(mr.iid());
             reply = "Committed the requested changes to this merge request.";
@@ -1157,7 +1173,8 @@ public class FixerService {
             MergeRequestDetails proposal = existingProposal != null ? existingProposal
                     : scmPort.createMergeRequest(projectId, proposalBranch, mr.sourceBranch(),
                             "Follow-up for !" + mr.iid() + ": " + mergeRequestTitle(plan),
-                            "Proposed changes requested in a comment on !" + mr.iid() + ".\n\n" + patch.mrSummary(),
+                            evidence.withRunEvidence("Proposed changes requested in a comment on !" + mr.iid()
+                                    + ".\n\n" + patch.mrSummary()),
                             List.of(botIdentity.label("automated")));
             recordProposal(proposal.iid());
             String reference = "!" + proposal.iid()
@@ -1387,8 +1404,8 @@ public class FixerService {
                     changesBranch,
                     mr.sourceBranch(),
                     "Pipeline fix for !" + mr.iid(),
-                    "Proposed CI fix for merge request !" + mr.iid() + ".\n\n"
-                            + patch.mrSummary(),
+                    evidence.withRunEvidence("Proposed CI fix for merge request !" + mr.iid() + ".\n\n"
+                            + patch.mrSummary()),
                     List.of(botIdentity.label("automated"), botIdentity.label("auto-fix-ci")));
             if (proposal.iid() == null || proposal.iid().isBlank()) {
                 throw new IllegalStateException("GitLab returned a pipeline-fix MR without an IID");
@@ -1400,6 +1417,7 @@ public class FixerService {
                     projectId, mergeRequestIid, proposal.iid(), changesBranch, attemptNumber);
         } else {
             recordProposal(mr.iid());
+            refreshRunEvidence(projectId, mr);
             LOGGER.info("Pipeline auto-fix committed to proposal branch: projectId={}, mr=!{}, "
                             + "branch={}, attempt={}, filesChanged={}",
                     projectId, mergeRequestIid, changesBranch, attemptNumber, patch.changes().size());

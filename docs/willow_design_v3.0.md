@@ -566,7 +566,7 @@ Every prompt constructed by `PromptPipeline` **must** pass through `GuardrailsSe
 
 4. `Pipeline Hook` (`object_attributes.status == "failed"` and `merge_request != null`):
 
-- Dispatch `PIPELINE_FIX` (`lockKey = "gitlab:" + projectId + ":mr:" + mrIid`).
+- Dispatch `PIPELINE_FIX` (`lockKey = "gitlab:" + projectId + ":mr:" + mrIid`). A `success` pipeline is dispatched the same way, but only refreshes the MR's evidence block (section 8.3) and ends `SKIPPED`.
 
 ### 8.2 Per-Target Locking & Atomic Virtual Thread Execution (`AtomicTaskDispatcher`)
 
@@ -588,6 +588,7 @@ Every prompt constructed by `PromptPipeline` **must** pass through `GuardrailsSe
 Instead of storing review/security state in a local database, the bot embeds invisible HTML markers inside its GitLab comments:
 
 - `<!-- <bot-slug>-summary -->` — Appended to the MR description (or summary comment) so subsequent pushes update or skip regenerating the summary cleanly.
+- `<!-- <bot-slug>-evidence -->` … `<!-- /<bot-slug>-evidence -->` — The **Evidence** block in the description of every MR Willow opens (issue fix, comment-fix proposal, pipeline-fix proposal) and of its own MRs it commits to again. It lists **Tests** (test report summary of the project's CI pipeline: run / passed / failed / skipped), **Checks** (status of each pipeline job, with a link to the pipeline), and, from Willow's own run, **Time** (wall clock since the run started), **Cost** (EUR, tokens, models from `RunBudgetContext`) and **Memory** (JVM heap in use at publish). The CI lines sit between `<!-- <bot-slug>-evidence-ci -->` markers: they say "waiting for the CI pipeline" when the MR is opened and are replaced by `EvidenceService.refreshCi` when the pipeline finishes (`success` or `failed`); the run lines are rewritten each time Willow commits again. Willow only edits the block on MRs whose source branch starts with `<bot-slug>/`.
 - `<!-- <bot-slug>-security-report -->` — Used to locate and update the bot's existing security comment on an MR when new commits are pushed, rather than spamming duplicate top-level comments.
 
 ---
@@ -640,7 +641,7 @@ Instead of storing review/security state in a local database, the bot embeds inv
 2. **MR Summary & Tracker Sync:**
 
 - Check for Jira key in branch name, MR title, or commits via `TrackerPort.extractWorkItemKey(...)`. If found, fetch acceptance criteria and link the MR in Jira.
-- If MR description is empty or does not yet contain `<!-- <bot-slug>-summary -->`, make one cheap LLM call (`summary` route) to generate **What / Why / Risks / Test Evidence**, append the current identity's summary marker, and update the MR description.
+- If MR description is empty or does not yet contain `<!-- <bot-slug>-summary -->`, make one cheap LLM call (`summary` route) to generate **What / Why / Risks**, append the current identity's summary marker, and update the MR description. Test results are not part of the summary: the model is told to leave tests, checks, cost and time out, and it is not shown the MR's evidence block (section 8.3), which reports them from CI and the run itself.
 
 3. **Fixed Conventions Check:**
 

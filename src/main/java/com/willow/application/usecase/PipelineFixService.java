@@ -4,6 +4,7 @@ import com.willow.application.port.out.PipelineFixAttemptPort;
 import com.willow.application.rules.RepositoryContext;
 import com.willow.application.rules.RepositoryRules;
 import com.willow.application.service.BotIdentity;
+import com.willow.application.service.EvidenceService;
 import com.willow.application.service.GuardrailsService;
 import com.willow.application.service.PromptInjectionGuard;
 import com.willow.application.service.PromptInput;
@@ -53,6 +54,7 @@ public class PipelineFixService implements WebhookTaskHandler {
     private final BotIdentity botIdentity;
     private final UseCaseFailureNotifier failureNotifier;
     private final PromptInjectionGuard injectionGuard;
+    private final EvidenceService evidence;
 
     public PipelineFixService(ScmPort scmPort,
                               RulesLoaderService rulesLoader,
@@ -118,6 +120,7 @@ public class PipelineFixService implements WebhookTaskHandler {
             throw new IllegalArgumentException("maxFixAttempts cannot be negative");
         }
         this.maxFixAttempts = maxFixAttempts;
+        this.evidence = new EvidenceService(scmPort, botIdentity);
     }
 
     @Override
@@ -160,6 +163,16 @@ public class PipelineFixService implements WebhookTaskHandler {
             }
         }
 
+        try {
+            evidence.refreshCi(task.projectId(), mrIid, pipelineId);
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Could not update the evidence block: projectId={}, mr=!{}, pipeline={}",
+                    task.projectId(), mrIid, pipelineId, exception);
+        }
+        if ("success".equals(task.attributes().get("pipelineStatus"))) {
+            return RunStatus.SKIPPED;
+        }
+
         long attempts;
         String extractedLogs;
         boolean autoFixTriggered = false;
@@ -172,6 +185,13 @@ public class PipelineFixService implements WebhookTaskHandler {
                 return RunStatus.SKIPPED;
             }
             MergeRequestDetails mr = scmPort.getMergeRequest(task.projectId(), mrIid);
+            if (mr.sourceBranch() != null && scmPort.hasOpenMergeRequestTargeting(
+                    task.projectId(), mr.sourceBranch(), botIdentity.branch("pipeline-fix-"))) {
+                LOGGER.info("Pipeline failure skipped (a pipeline-fix proposal is already open on this merge "
+                                + "request): projectId={}, mr=!{}, pipeline={}",
+                        task.projectId(), mrIid, pipelineId);
+                return RunStatus.SKIPPED;
+            }
             List<String> failedJobIds = scmPort.getFailedJobIdsForPipeline(task.projectId(), pipelineId);
             List<Result> failures = new ArrayList<>();
             for (String jobId : failedJobIds) {

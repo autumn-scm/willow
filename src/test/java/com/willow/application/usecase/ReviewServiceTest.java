@@ -113,6 +113,37 @@ class ReviewServiceTest {
     }
 
     @Test
+    void summaryPromptLeavesTestClaimsToTheEvidenceBlock() {
+        String evidenceBlock = "<!-- team-helper-evidence -->\n### Evidence\n- **Tests:** 12 run, 11 passed, 1 failed\n"
+                + "<!-- /team-helper-evidence -->";
+        MergeRequestDetails mr = new MergeRequestDetails(
+                "id", "7", "project", "Improve security", "Closes #4\n\n" + evidenceBlock,
+                "feature", "main", "head", "base", false, "author", List.of(), "opened", "url");
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr);
+        DiffFile diff = new DiffFile("src/App.java", "src/App.java", false, false, false,
+                "@@ -1 +1 @@\n+class App {}", 1, 0);
+        when(scmPort.getMergeRequestDiffs("project", "7")).thenReturn(List.of(diff));
+        when(rulesLoader.load("project")).thenReturn(context(rulesWithReviewAndDiff(diff)));
+        when(trackerPort.isEnabled()).thenReturn(false);
+        when(promptPipeline.complete(any(PromptInput.class))).thenReturn(
+                new ModelResponse("**What**\nX", "test", "summary", 1, 1, 0, 1),
+                new ModelResponse("[]", "test", "review", 1, 1, 0, 1));
+
+        service.handle(task());
+
+        ArgumentCaptor<PromptInput> prompts = ArgumentCaptor.forClass(PromptInput.class);
+        verify(promptPipeline, times(2)).complete(prompts.capture());
+        PromptInput summary = prompts.getAllValues().getFirst();
+        assertThat(summary.systemInstructions()).contains("What, Why, Risks.").doesNotContain("Test Evidence");
+        assertThat(summary.forgeContent()).contains("Closes #4").doesNotContain("11 passed");
+        verify(scmPort).updateMergeRequest(org.mockito.ArgumentMatchers.eq("project"),
+                org.mockito.ArgumentMatchers.eq("7"),
+                org.mockito.ArgumentMatchers.argThat(text -> text != null && text.contains("11 passed")
+                        && text.contains("**What**")),
+                org.mockito.ArgumentMatchers.eq(List.of()), org.mockito.ArgumentMatchers.eq(List.of()));
+    }
+
+    @Test
     void summaryMarkerPreventsSecondSummaryButAllowsAiReview() {
         MergeRequestDetails mr = new MergeRequestDetails(
                 "id", "7", "project", "Fix imports", "Text\n\n<!-- team-helper-summary -->",

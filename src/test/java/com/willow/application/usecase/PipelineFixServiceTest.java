@@ -183,7 +183,7 @@ class PipelineFixServiceTest {
         assertThat(service.handle(branchPipelineTask("refs/merge-requests/12/head")))
                 .isEqualTo(RunStatus.COMPLETED);
 
-        verify(scmPort).getMergeRequest("project", "12");
+        verify(scmPort, org.mockito.Mockito.atLeastOnce()).getMergeRequest("project", "12");
         verify(scmPort, never()).findOpenMergeRequestIidBySourceBranch(any(), any());
         verify(fixerService).fixPipelineFailure(org.mockito.ArgumentMatchers.eq("project"),
                 org.mockito.ArgumentMatchers.eq("12"), org.mockito.ArgumentMatchers.eq("701"),
@@ -234,6 +234,20 @@ class PipelineFixServiceTest {
 
     private RepositoryContext context() {
         return new RepositoryContext("main", RepositoryRules.defaults(), "");
+    }
+
+    @Test
+    void skipsSummaryAndFixWhileAPipelineFixProposalIsOpenOnTheMergeRequest() {
+        when(rulesLoader.load("project")).thenReturn(context());
+        when(scmPort.getMergeRequest("project", "7")).thenReturn(mr("willow/issue-4-x", List.of()));
+        when(scmPort.hasOpenMergeRequestTargeting("project", "willow/issue-4-x", "team-helper/pipeline-fix-"))
+                .thenReturn(true);
+
+        assertThat(service.handle(task())).isEqualTo(RunStatus.SKIPPED);
+
+        verify(promptPipeline, never()).complete(any(PromptInput.class));
+        verify(scmPort, never()).postMergeRequestComment(any(), any(), any());
+        verify(fixerService, never()).fixPipelineFailure(any(), any(), any(), anyInt(), any());
     }
 
     private static MergeRequestDetails mr(String sourceBranch, List<String> labels) {

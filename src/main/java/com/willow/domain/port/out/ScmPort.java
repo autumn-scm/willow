@@ -5,6 +5,7 @@ import com.willow.domain.model.DiscussionThread;
 import com.willow.domain.model.FileChange;
 import com.willow.domain.model.IssueDetails;
 import com.willow.domain.model.MergeRequestDetails;
+import com.willow.domain.model.PipelineEvidence;
 
 import java.util.List;
 import java.util.Optional;
@@ -60,7 +61,17 @@ public interface ScmPort {
 
     boolean hasOpenIssueFixMergeRequest(String projectId, String branchPrefix);
 
+    /** Whether an open MR targets {@code targetBranch} from a source branch starting with {@code sourceBranchPrefix}. */
+    default boolean hasOpenMergeRequestTargeting(String projectId, String targetBranch, String sourceBranchPrefix) {
+        return false;
+    }
+
     String getPipelineJobLog(String projectId, String jobId);
 
     List<String> getFailedJobIdsForPipeline(String projectId, String pipelineId);
+
+    /** Status, test report summary and jobs of a pipeline; empty when the forge has no such pipeline. */
+    default Optional<PipelineEvidence> getPipelineEvidence(String projectId, String pipelineId) {
+        return Optional.empty();
+    }
 }

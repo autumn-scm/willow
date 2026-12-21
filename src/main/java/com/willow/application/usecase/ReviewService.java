@@ -334,6 +334,14 @@ public class ReviewService implements WebhookTaskHandler {
         return null;
     }
 
+    /** The evidence block is reported as is; the summary model must not see it, restate it or contradict it. */
+    private String withoutEvidenceBlock(String description) {
+        String marker = botIdentity.marker("evidence");
+        String closing = marker.replace("<!-- ", "<!-- /");
+        return Pattern.compile(Pattern.quote(marker) + ".*?" + Pattern.quote(closing), Pattern.DOTALL)
+                .matcher(description).replaceAll("").strip();
+    }
+
     private boolean addOrRefreshSummary(WebhookTask task,
                                         MergeRequestDetails mr,
                                         String title,
@@ -347,10 +355,12 @@ public class ReviewService implements WebhookTaskHandler {
         }
         ModelResponse response = promptPipeline.complete(new PromptInput(
                 UseCaseType.MR_REVIEW,
-                "Generate a concise merge request summary with exactly these sections: What, Why, Risks, "
-                        + "Test Evidence. Do not invent test evidence.",
+                "Generate a concise merge request summary with exactly these sections: What, Why, Risks. "
+                        + "Do not write about tests, checks, cost or run time: the merge request's "
+                        + "evidence block reports those from CI.",
                 "merge_request_summary",
-                buildSummaryContent(title, injectionGuard.neutralize(description, task.projectId()),
+                buildSummaryContent(title, injectionGuard.neutralize(withoutEvidenceBlock(description),
+                                task.projectId()),
                         diffs, acceptanceCriteria),
                 task.projectId(),
                 context.agentsMd(),

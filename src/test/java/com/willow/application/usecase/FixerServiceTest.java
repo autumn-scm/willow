@@ -40,6 +40,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
@@ -95,11 +96,11 @@ class FixerServiceTest {
         verify(scmPort).commitChanges("project", "willow/issue-42-20261206150000",
                 "Fix parser", List.of(new FileChange(
                         "src/Parser.java", FileChange.Action.UPDATE, "class Parser { }")));
-        verify(scmPort).createMergeRequest("project", "willow/issue-42-20261206150000", "main",
-                "Reject invalid parser input",
-                "Closes #42\n\nReject invalid parser input\n\nChanges:\n"
-                        + "- `src/Parser.java` (UPDATE): Reject invalid input",
-                List.of("willow::automated"));
+        verify(scmPort).createMergeRequest(eq("project"), eq("willow/issue-42-20261206150000"), eq("main"),
+                eq("Reject invalid parser input"),
+                startsWith("Closes #42\n\nReject invalid parser input\n\nChanges:\n"
+                        + "- `src/Parser.java` (UPDATE): Reject invalid input\n\n<!-- willow-evidence -->"),
+                eq(List.of("willow::automated")));
         verify(scmPort).updateIssueLabels("project", "42",
                 List.of("willow::in-review"), List.of("willow::ready"));
         ArgumentCaptor<PromptInput> prompt = ArgumentCaptor.forClass(PromptInput.class);
@@ -192,9 +193,11 @@ class FixerServiceTest {
         assertThat(renamedService.fixIssue(issueTask())).isEqualTo(RunStatus.COMPLETED);
 
         verify(scmPort).createBranch("project", "team-helper/issue-42-20261206150000", "main");
-        verify(scmPort).createMergeRequest("project", "team-helper/issue-42-20261206150000", "main",
-                "Add parser", "Closes #42\n\nAdd parser\n\nChanges:\n- `Parser.java` (CREATE): Add the parser",
-                List.of("team-helper::automated"));
+        verify(scmPort).createMergeRequest(eq("project"), eq("team-helper/issue-42-20261206150000"), eq("main"),
+                eq("Add parser"),
+                startsWith("Closes #42\n\nAdd parser\n\nChanges:\n- `Parser.java` (CREATE): Add the parser"
+                        + "\n\n<!-- team-helper-evidence -->"),
+                eq(List.of("team-helper::automated")));
         verify(scmPort).updateIssueLabels("project", "42",
                 List.of("team-helper::in-review"), List.of("team-helper::ready"));
     }
@@ -266,10 +269,10 @@ class FixerServiceTest {
         when(scmPort.commitChanges("project", branchName, "Handle null input",
                 List.of(new FileChange("src/Parser.java", FileChange.Action.UPDATE, "class Parser { }"))))
                 .thenReturn("commit-sha");
-        when(scmPort.createMergeRequest("project", branchName, "feature",
-                "Review fix for !7",
-                "Proposed fix for a review discussion on !7.\n\nAdded the null guard.",
-                List.of("willow::automated")))
+        when(scmPort.createMergeRequest(eq("project"), eq(branchName), eq("feature"),
+                eq("Review fix for !7"),
+                startsWith("Proposed fix for a review discussion on !7.\n\nAdded the null guard."),
+                eq(List.of("willow::automated"))))
                 .thenReturn(new MergeRequestDetails("proposal-id", "12", "project",
                         "Review fix for !7", "Proposal description", "willow/comment-fix-7-note",
                         "feature", "head", "base", false, "willow-bot", List.of("willow::automated"),
@@ -283,10 +286,11 @@ class FixerServiceTest {
                 List.of(new FileChange("src/Parser.java", FileChange.Action.UPDATE, "class Parser { }")));
         verify(scmPort, never()).commitChanges("project", "feature", "Handle null input",
                 List.of(new FileChange("src/Parser.java", FileChange.Action.UPDATE, "class Parser { }")));
-        verify(scmPort).createMergeRequest("project", branchName, "feature",
-                "Review fix for !7",
-                "Proposed fix for a review discussion on !7.\n\nAdded the null guard.",
-                List.of("willow::automated"));
+        verify(scmPort).createMergeRequest(eq("project"), eq(branchName), eq("feature"),
+                eq("Review fix for !7"),
+                startsWith("Proposed fix for a review discussion on !7.\n\nAdded the null guard."
+                        + "\n\n<!-- willow-evidence -->"),
+                eq(List.of("willow::automated")));
         verify(scmPort).replyToDiscussion("project", "7", "discussion",
                 "Opened proposal MR !12 (https://gitlab.example/project/-/merge_requests/12): "
                         + "Added the null guard.");
@@ -367,10 +371,10 @@ class FixerServiceTest {
                 {"changes":[{"filePath":"src/Parser.java","action":"UPDATE","content":"class Parser {}"}],
                  "commitMessage":"Fix parser compilation","explanation":"Corrected the parser compile error."}
                 """, "test", "fixer", 10, 20, 0, 1));
-        when(scmPort.createMergeRequest("project", "willow/pipeline-fix-7-700", "feature",
-                "Pipeline fix for !7",
-                "Proposed CI fix for merge request !7.\n\nCorrected the parser compile error.",
-                List.of("willow::automated", "willow::auto-fix-ci")))
+        when(scmPort.createMergeRequest(eq("project"), eq("willow/pipeline-fix-7-700"), eq("feature"),
+                eq("Pipeline fix for !7"),
+                startsWith("Proposed CI fix for merge request !7.\n\nCorrected the parser compile error."),
+                eq(List.of("willow::automated", "willow::auto-fix-ci"))))
                 .thenReturn(new MergeRequestDetails("proposal", "12", "project", "Pipeline fix for !7",
                         "description", "willow/pipeline-fix-7-700", "feature",
                         "head", "base", false, "willow-bot",
@@ -383,10 +387,11 @@ class FixerServiceTest {
         verify(scmPort).commitChanges("project", "willow/pipeline-fix-7-700",
                 "Fix parser compilation",
                 List.of(new FileChange("src/Parser.java", FileChange.Action.UPDATE, "class Parser {}")));
-        verify(scmPort).createMergeRequest("project", "willow/pipeline-fix-7-700", "feature",
-                "Pipeline fix for !7",
-                "Proposed CI fix for merge request !7.\n\nCorrected the parser compile error.",
-                List.of("willow::automated", "willow::auto-fix-ci"));
+        verify(scmPort).createMergeRequest(eq("project"), eq("willow/pipeline-fix-7-700"), eq("feature"),
+                eq("Pipeline fix for !7"),
+                startsWith("Proposed CI fix for merge request !7.\n\nCorrected the parser compile error."
+                        + "\n\n<!-- willow-evidence -->"),
+                eq(List.of("willow::automated", "willow::auto-fix-ci")));
         verify(pipelineFixAttemptPort).initializeAttempts("project", "12", 1);
     }
 

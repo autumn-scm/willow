@@ -8,6 +8,7 @@ import com.willow.domain.model.DiscussionThread;
 import com.willow.domain.model.FileChange;
 import com.willow.domain.model.IssueDetails;
 import com.willow.domain.model.MergeRequestDetails;
+import com.willow.domain.model.PipelineEvidence;
 import com.willow.domain.port.out.ScmPort;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -446,6 +447,40 @@ public class GitLabAdapter implements ScmPort {
         }
     }
 
+    @Override
+    public boolean hasOpenMergeRequestTargeting(String projectId, String targetBranch, String sourceBranchPrefix) {
+        if (targetBranch == null || targetBranch.isBlank() || sourceBranchPrefix == null) {
+            return false;
+        }
+        int page = 1;
+        while (true) {
+            ResponseEntity<String> response = restClient.get()
+                    .uri(endpoint("/projects/" + encodeProject(projectId)
+                            + "/merge_requests?state=opened&target_branch=" + encodePathSegment(targetBranch)
+                            + "&per_page=100&page=" + page))
+                    .retrieve()
+                    .toEntity(String.class);
+            JsonNode array;
+            try {
+                array = objectMapper.readTree(response.getBody() == null ? "[]" : response.getBody());
+            } catch (Exception exception) {
+                throw new IllegalStateException("Invalid GitLab merge request list response", exception);
+            }
+            if (array.isArray() && containsOpenIssueBranch(array, sourceBranchPrefix)) {
+                return true;
+            }
+            String nextPage = response.getHeaders().getFirst("X-Next-Page");
+            if (nextPage == null || nextPage.isBlank()) {
+                return false;
+            }
+            try {
+                page = Integer.parseInt(nextPage);
+            } catch (NumberFormatException exception) {
+                throw new IllegalStateException("GitLab returned an invalid merge request page", exception);
+            }
+        }
+    }
+
     private static boolean containsOpenIssueBranch(JsonNode mergeRequests, String branchPrefix) {
         for (JsonNode mergeRequest : mergeRequests) {
             if ("opened".equals(mergeRequest.path("state").asText())
@@ -477,6 +512,41 @@ public class GitLabAdapter implements ScmPort {
             }
         }
         return ids;
+    }
+
+    @Override
+    public Optional<PipelineEvidence> getPipelineEvidence(String projectId, String pipelineId) {
+        String base = "/projects/" + encodeProject(projectId) + "/pipelines/" + encodePathSegment(pipelineId);
+        JsonNode pipeline;
+        try {
+            pipeline = getJson(base);
+        } catch (HttpClientErrorException.NotFound e) {
+            return Optional.empty();
+        }
+        if (pipeline == null || pipeline.isMissingNode() || pipeline.isNull()) {
+            return Optional.empty();
+        }
+        Optional<PipelineEvidence.TestSummary> tests = Optional.empty();
+        try {
+            JsonNode total = getJson(base + "/test_report_summary").path("total");
+            if (total.isObject()) {
+                tests = Optional.of(new PipelineEvidence.TestSummary(total.path("count").asInt(0),
+                        total.path("success").asInt(0), total.path("failed").asInt(0),
+                        total.path("skipped").asInt(0), total.path("error").asInt(0)));
+            }
+        } catch (HttpClientErrorException e) {
+            // No test report for this pipeline or the project's GitLab does not offer one.
+        }
+        List<PipelineEvidence.Job> jobs = new ArrayList<>();
+        JsonNode jobArray = getJson(base + "/jobs?per_page=100");
+        if (jobArray.isArray()) {
+            for (JsonNode job : jobArray) {
+                jobs.add(new PipelineEvidence.Job(text(job, "name"), text(job, "status"),
+                        job.path("allow_failure").asBoolean(false)));
+            }
+        }
+        return Optional.of(new PipelineEvidence(pipelineId, text(pipeline, "status"), text(pipeline, "web_url"),
+                tests, jobs));
     }
 
     private static String text(JsonNode node, String field) {
