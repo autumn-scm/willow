@@ -62,8 +62,8 @@ class PipelineFixServiceTest {
         assertThat(service.handle(task())).isEqualTo(RunStatus.COMPLETED);
 
         verify(scmPort).postMergeRequestComment("project", "7",
-                "### Team Helper pipeline failure summary\n\n"
-                        + "Compilation failed because App.java references a missing symbol.");
+                "<!-- team-helper-pipeline-summary -->\n### Team Helper pipeline failure summary (pipeline #700)"
+                        + "\n\nCompilation failed because App.java references a missing symbol.");
         verify(fixerService).fixPipelineFailure(org.mockito.ArgumentMatchers.eq("project"),
                 org.mockito.ArgumentMatchers.eq("7"), org.mockito.ArgumentMatchers.eq("700"),
                 org.mockito.ArgumentMatchers.eq(1),
@@ -229,7 +229,8 @@ class PipelineFixServiceTest {
 
         // Only the summary comment was posted by PipelineFixService; FixerService owns fix failure feedback.
         verify(scmPort).postMergeRequestComment("project", "7",
-                "### Team Helper pipeline failure summary\n\nMissing symbol.");
+                "<!-- team-helper-pipeline-summary -->\n### Team Helper pipeline failure summary (pipeline #700)"
+                        + "\n\nMissing symbol.");
     }
 
     private RepositoryContext context() {

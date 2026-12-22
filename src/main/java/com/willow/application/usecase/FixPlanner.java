@@ -201,7 +201,7 @@ final class FixPlanner {
             List<String> missing = new ArrayList<>();
             for (JsonNode item : root.path("missing")) {
                 if (item.isTextual() && !item.asText().isBlank() && missing.size() < MAX_MISSING_ITEMS) {
-                    missing.add(cap(item.asText(), MAX_INSTRUCTION_CHARS));
+                    missing.add(cap(item.asText().replaceAll("\\s+", " "), MAX_INSTRUCTION_CHARS));
                 }
             }
             if (completeNode.asBoolean()) {

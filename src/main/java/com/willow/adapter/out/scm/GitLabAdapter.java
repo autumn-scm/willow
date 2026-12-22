@@ -100,6 +100,41 @@ public class GitLabAdapter implements ScmPort {
         }
     }
 
+    private static final int MAX_PAGES = 50;
+
+    /** A list endpoint read page by page (GitLab returns 20 items by default), merged into one array. */
+    private JsonNode getJsonPaged(String path) {
+        com.fasterxml.jackson.databind.node.ArrayNode all = objectMapper.createArrayNode();
+        String separator = path.contains("?") ? "&" : "?";
+        int page = 1;
+        for (int fetched = 0; fetched < MAX_PAGES; fetched++) {
+            ResponseEntity<String> response = restClient.get()
+                    .uri(endpoint(path + separator + "per_page=100&page=" + page))
+                    .retrieve()
+                    .toEntity(String.class);
+            JsonNode array;
+            try {
+                array = objectMapper.readTree(response.getBody() == null ? "[]" : response.getBody());
+            } catch (Exception exception) {
+                throw new IllegalStateException("Invalid GitLab JSON response", exception);
+            }
+            if (!array.isArray()) {
+                return array;
+            }
+            all.addAll((com.fasterxml.jackson.databind.node.ArrayNode) array);
+            String nextPage = response.getHeaders().getFirst("X-Next-Page");
+            if (nextPage == null || nextPage.isBlank()) {
+                break;
+            }
+            try {
+                page = Integer.parseInt(nextPage);
+            } catch (NumberFormatException exception) {
+                throw new IllegalStateException("GitLab returned an invalid page number", exception);
+            }
+        }
+        return all;
+    }
+
     private JsonNode sendJson(org.springframework.web.client.RestClient.RequestBodySpec spec, Object body) {
         String response = spec.contentType(MediaType.APPLICATION_JSON)
                 .body(body)
@@ -141,6 +176,20 @@ public class GitLabAdapter implements ScmPort {
         sendJson(restClient.post()
                         .uri(endpoint("/projects/" + encodeProject(projectId) + "/issues/" + issueIid + "/notes")),
                 java.util.Map.of("body", markdownBody));
+    }
+
+    @Override
+    public boolean hasIssueCommentContaining(String projectId, String issueIid, String text) {
+        JsonNode notes = getJsonPaged("/projects/" + encodeProject(projectId) + "/issues/" + issueIid + "/notes");
+        if (notes.isArray()) {
+            for (JsonNode note : notes) {
+                String body = text(note, "body");
+                if (body != null && body.contains(text)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     @Override
@@ -189,7 +238,7 @@ public class GitLabAdapter implements ScmPort {
 
     @Override
     public List<DiffFile> getMergeRequestDiffs(String projectId, String mrIid) {
-        JsonNode array = getJson("/projects/" + encodeProject(projectId)
+        JsonNode array = getJsonPaged("/projects/" + encodeProject(projectId)
                 + "/merge_requests/" + mrIid + "/diffs");
         List<DiffFile> result = new ArrayList<>();
         if (array.isArray()) {
@@ -203,16 +252,30 @@ public class GitLabAdapter implements ScmPort {
                         n.path("deleted_file").asBoolean(false),
                         n.path("renamed_file").asBoolean(false),
                         unifiedDiff,
-                        unifiedDiff.lines().mapToInt(line -> line.startsWith("+") && !line.startsWith("+++") ? 1 : 0).sum(),
-                        unifiedDiff.lines().mapToInt(line -> line.startsWith("-") && !line.startsWith("---") ? 1 : 0).sum()));
+                        countChangedLines(unifiedDiff, '+'),
+                        countChangedLines(unifiedDiff, '-')));
             }
         }
         return result;
     }
 
+    /** Lines added or removed inside hunks; any file header before the first hunk is not counted. */
+    private static int countChangedLines(String unifiedDiff, char marker) {
+        int count = 0;
+        boolean inHunk = false;
+        for (String line : unifiedDiff.split("\\r?\\n", -1)) {
+            if (line.startsWith("@@")) {
+                inHunk = true;
+            } else if (inHunk && !line.isEmpty() && line.charAt(0) == marker) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     @Override
     public List<String> getMergeRequestCommitMessages(String projectId, String mrIid) {
-        JsonNode array = getJson("/projects/" + encodeProject(projectId)
+        JsonNode array = getJsonPaged("/projects/" + encodeProject(projectId)
                 + "/merge_requests/" + mrIid + "/commits");
         List<String> messages = new ArrayList<>();
         if (array.isArray()) {
@@ -225,7 +288,7 @@ public class GitLabAdapter implements ScmPort {
 
     @Override
     public List<DiscussionThread> getMergeRequestDiscussions(String projectId, String mrIid) {
-        JsonNode array = getJson("/projects/" + encodeProject(projectId)
+        JsonNode array = getJsonPaged("/projects/" + encodeProject(projectId)
                 + "/merge_requests/" + mrIid + "/discussions");
         List<DiscussionThread> result = new ArrayList<>();
         if (array.isArray()) {
@@ -501,7 +564,7 @@ public class GitLabAdapter implements ScmPort {
 
     @Override
     public List<String> getFailedJobIdsForPipeline(String projectId, String pipelineId) {
-        JsonNode array = getJson("/projects/" + encodeProject(projectId)
+        JsonNode array = getJsonPaged("/projects/" + encodeProject(projectId)
                 + "/pipelines/" + pipelineId + "/jobs?scope[]=failed");
         List<String> ids = new ArrayList<>();
         if (array.isArray()) {

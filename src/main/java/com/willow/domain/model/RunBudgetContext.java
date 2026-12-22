@@ -202,6 +202,20 @@ public final class RunBudgetContext {
     }
 
     public synchronized double remainingCostEur() {
+        double remaining = Math.max(0.0, maxCostEurPerJob - costEur);
+        if (sliceOpen) {
+            remaining = Math.min(remaining, Math.max(0.0, sliceMaxCostEur - (costEur - sliceStartCostEur)));
+        }
+        return remaining;
+    }
+
+    /** Tokens left in the whole run, whatever slice is open. */
+    public synchronized long runRemainingTokens() {
+        return Math.max(0, maxTokensPerJob - totalTokens());
+    }
+
+    /** EUR left in the whole run, whatever slice is open. */
+    public synchronized double runRemainingCostEur() {
         return Math.max(0.0, maxCostEurPerJob - costEur);
     }
 

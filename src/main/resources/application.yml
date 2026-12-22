@@ -96,36 +96,36 @@ willow:
                 {
                     provider: local-ollama,
                     model: "qwen2.5-coder:3b",
-                    costEurPer1mIn: 0.9,
-                    costEurPer1mOut: 2.8,
+                    costEurPer1mIn: 0.0,
+                    costEurPer1mOut: 0.0,
                 }
             summary:
                 {
                     provider: local-ollama,
                     model: "qwen2.5-coder:3b",
-                    costEurPer1mIn: 0.9,
-                    costEurPer1mOut: 2.8,
+                    costEurPer1mIn: 0.0,
+                    costEurPer1mOut: 0.0,
                 }
             pipeline-summary:
                 {
                     provider: local-ollama,
                     model: "qwen2.5-coder:3b",
-                    costEurPer1mIn: 0.9,
-                    costEurPer1mOut: 2.8,
+                    costEurPer1mIn: 0.0,
+                    costEurPer1mOut: 0.0,
                 }
             security-explain:
                 {
                     provider: local-ollama,
                     model: "qwen2.5-coder:3b",
-                    costEurPer1mIn: 0.9,
-                    costEurPer1mOut: 2.8,
+                    costEurPer1mIn: 0.0,
+                    costEurPer1mOut: 0.0,
                 }
             review-standard:
                 {
                     provider: local-ollama,
                     model: "qwen2.5-coder:3b",
-                    costEurPer1mIn: 0.9,
-                    costEurPer1mOut: 2.8,
+                    costEurPer1mIn: 0.0,
+                    costEurPer1mOut: 0.0,
                 }
             fix-planning:
                 {

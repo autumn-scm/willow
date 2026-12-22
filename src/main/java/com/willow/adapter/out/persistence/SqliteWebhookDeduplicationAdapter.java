@@ -40,6 +40,23 @@ public class SqliteWebhookDeduplicationAdapter implements WebhookDeduplicationPo
         return new WebhookDeduplicationResult(true, claimedSemanticKeys);
     }
 
+    @Override
+    public void release(String semanticKey) {
+        jdbcClient.sql("DELETE FROM processed_events WHERE event_key = :key")
+                .param("key", semanticKey)
+                .update();
+    }
+
+    @Override
+    public int deleteOlderThanDays(int days) {
+        return jdbcClient.sql("""
+                        DELETE FROM processed_events
+                        WHERE processed_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', :offset)
+                        """)
+                .param("offset", "-" + days + " days")
+                .update();
+    }
+
     private boolean insert(String eventKey, UseCaseType useCase, String projectId) {
         return jdbcClient.sql("""
                         INSERT OR IGNORE INTO processed_events (event_key, source, use_case, project_id)

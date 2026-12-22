@@ -39,44 +39,42 @@ public class RiskScorer {
                 : diff.oldPath() == null ? "" : diff.oldPath().replace('\\', '/');
     }
 
+    /**
+     * Glob match over repository paths. {@code *} stays inside one path segment, {@code **} crosses segments,
+     * {@code **}{@code /} also matches no directory at all, a trailing {@code /**} matches a directory and
+     * everything below it, and a plain directory name matches that directory at the repository root. A pattern
+     * without a slash (such as {@code pom.xml} or {@code *.md}) matches the file name at any depth.
+     */
     public static boolean matchesAny(List<String> patterns, String path) {
-        String normalizedPath = "/" + path.replace('\\', '/').replaceAll("^/+", "");
         String normalized = path.replace('\\', '/').replaceAll("^/+", "");
         for (String rawPattern : patterns) {
             if (rawPattern == null || rawPattern.isBlank()) {
                 continue;
             }
             String pattern = rawPattern.trim().replace('\\', '/').replaceAll("^/+", "");
-            if (matchesPattern(pattern, normalized, normalizedPath)) {
+            if (matchesPattern(pattern, normalized)) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean matchesPattern(String pattern, String path, String slashPath) {
+    private static boolean matchesPattern(String pattern, String path) {
         if (pattern.equals(path)) {
             return true;
         }
-        if (pattern.startsWith("**/")) {
-            String suffix = pattern.substring(3);
-            if (matchesPattern(suffix, path, slashPath)) {
+        String regex = toRegex(pattern);
+        if (path.matches(regex)) {
+            return true;
+        }
+        if (!pattern.contains("/")) {
+            String name = path.substring(path.lastIndexOf('/') + 1);
+            if (name.matches(regex)) {
                 return true;
             }
-            if (suffix.contains("/")) {
-                return slashPath.matches(toRegex(pattern));
-            }
-            return path.equals(suffix) || path.endsWith("/" + suffix)
-                    || (!suffix.contains("*") && path.contains("/" + suffix + "/"));
         }
-        if (pattern.endsWith("/**")) {
-            String prefix = pattern.substring(0, pattern.length() - 3);
-            return path.equals(prefix) || path.startsWith(prefix + "/");
-        }
-        if (pattern.contains("*")) {
-            return path.matches(toRegex(pattern));
-        }
-        return path.startsWith(pattern + "/");
+        // A plain directory pattern covers everything below it.
+        return !pattern.endsWith("/**") && path.matches(regex + "/.*");
     }
 
     private static String toRegex(String pattern) {
@@ -85,12 +83,26 @@ public class RiskScorer {
             char character = pattern.charAt(i);
             if (character == '*') {
                 if (i + 1 < pattern.length() && pattern.charAt(i + 1) == '*') {
-                    regex.append(".*");
-                    i++;
+                    boolean slashAfter = i + 2 < pattern.length() && pattern.charAt(i + 2) == '/';
+                    boolean slashBefore = i > 0 && pattern.charAt(i - 1) == '/';
+                    if (slashAfter) {
+                        regex.append("(?:.*/)?");
+                        i += 2;
+                    } else if (slashBefore && i + 2 == pattern.length()) {
+                        // "dir/**": the directory itself or anything below it
+                        regex.setLength(regex.length() - 1);
+                        regex.append("(?:/.*)?");
+                        i++;
+                    } else {
+                        regex.append(".*");
+                        i++;
+                    }
                 } else {
                     regex.append("[^/]*");
                 }
-            } else if (".[](){}+$^|".indexOf(character) >= 0) {
+            } else if (character == '?') {
+                regex.append("[^/]");
+            } else if (".[](){}+$^|\\".indexOf(character) >= 0) {
                 regex.append('\\').append(character);
             } else {
                 regex.append(character);

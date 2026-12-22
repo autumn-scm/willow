@@ -15,4 +15,13 @@ public interface WebhookDeduplicationPort {
             String projectId,
             UseCaseType deliveryUseCase,
             Map<String, UseCaseType> semanticKeys);
+
+    /** Forgets a semantic key, so a run that failed can be triggered again (for example by re-adding a label). */
+    default void release(String semanticKey) {
+    }
+
+    /** Deletes keys older than the given number of days. Returns how many were removed. */
+    default int deleteOlderThanDays(int days) {
+        return 0;
+    }
 }

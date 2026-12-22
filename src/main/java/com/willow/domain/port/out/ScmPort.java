@@ -21,6 +21,11 @@ public interface ScmPort {
 
     void postIssueComment(String projectId, String issueIid, String markdownBody);
 
+    /** True when a note of the issue contains the text (for example a hidden marker). */
+    default boolean hasIssueCommentContaining(String projectId, String issueIid, String text) {
+        return false;
+    }
+
     MergeRequestDetails getMergeRequest(String projectId, String mrIid);
 
     Optional<String> findOpenMergeRequestIidBySourceBranch(String projectId, String sourceBranch);

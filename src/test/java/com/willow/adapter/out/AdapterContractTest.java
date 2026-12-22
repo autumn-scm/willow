@@ -404,14 +404,14 @@ class AdapterContractTest {
             return "[{\"state\":\"opened\",\"source_branch\":\"willow/issue-4-abc\"}]";
         }
         if (path.endsWith("/merge_requests") && method.equals("POST")) return "{\"iid\":9}";
-        if (path.endsWith("/merge_requests/9/diffs")) {
+        if (path.contains("/merge_requests/9/diffs")) {
             return """
                     [{"old_path":"src/Main.java","new_path":"src/Main.java","new_file":false,
                       "deleted_file":false,"renamed_file":false,"diff":"@@ -1 +1 @@\\n-old\\n+new"}]
                     """;
         }
-        if (path.endsWith("/merge_requests/9/commits")) return "[{\"message\":\"commit subject\"}]";
-        if (path.endsWith("/merge_requests/9/discussions")) {
+        if (path.contains("/merge_requests/9/commits")) return "[{\"message\":\"commit subject\"}]";
+        if (path.contains("/merge_requests/9/discussions")) {
             return """
                     [{"id":"discussion-1","notes":[{"id":2,"body":"Review note","author":{"username":"bob"},
                       "position":{"new_path":"src/Main.java","new_line":12},"resolved":false}]}]
@@ -430,7 +430,7 @@ class AdapterContractTest {
         if (path.endsWith("/projects/group%2Fproject")) return "{\"default_branch\":\"main\"}";
         if (path.endsWith("/repository/commits")) return "{\"id\":\"commit-sha\"}";
         if (path.endsWith("/jobs/77/trace")) return "job output";
-        if (path.endsWith("/pipelines/88/jobs?scope[]=failed")) return "[{\"id\":77,\"status\":\"failed\"}]";
+        if (path.contains("/pipelines/88/jobs?scope[]=failed")) return "[{\"id\":77,\"status\":\"failed\"}]";
         if (path.equals("/jira/rest/api/3/issue/ABC-42")) {
             return """
                     {"key":"ABC-42","fields":{"summary":"Example issue",

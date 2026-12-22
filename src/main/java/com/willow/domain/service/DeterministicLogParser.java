@@ -9,7 +9,7 @@ public class DeterministicLogParser {
 
     private static final int MAX_SUMMARY_LENGTH = 3_999;
     private static final Pattern COMPILATION_ERROR = Pattern.compile(
-            "(?i)(?:\\[ERROR\\].*\\.\\w+:\\[\\d+[,)]|\\berror:|\\be: file:|compilation error|compile(?:java|kotlin)? failed|maven-compiler-plugin)");
+            "(?i)(?:\\[ERROR\\].*\\.\\w+:\\[\\d+[,)]|\\berror:|\\be: file:|compilation error|compilation failure|compile(?:java|kotlin)? failed|\\[ERROR\\].*maven-compiler-plugin)");
     private static final Pattern TEST_FAILURE = Pattern.compile(
             "(?i)(?:tests? run:.*(?:failures?:\\s*[1-9]|errors?:\\s*[1-9])|"
                     + "there (?:were|was) failing tests?|assertionfailederror|assertionerror|"

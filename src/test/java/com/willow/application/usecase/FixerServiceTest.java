@@ -1843,7 +1843,7 @@ class FixerServiceTest {
         verify(promptPipeline, times(5)).complete(any(PromptInput.class));
         ArgumentCaptor<String> description = ArgumentCaptor.forClass(String.class);
         verify(scmPort).createMergeRequest(eq("project"), any(), eq("main"), any(), description.capture(), any());
-        assertThat(description.getValue()).contains("**Not complete yet.**", "- invalid input is not  rejected");
+        assertThat(description.getValue()).contains("**Not complete yet.**", "- invalid input is not rejected");
     }
 
     @Test

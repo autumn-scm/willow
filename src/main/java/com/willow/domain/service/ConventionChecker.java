@@ -27,7 +27,7 @@ public class ConventionChecker {
             for (AddedLine addedLine : addedLines) {
                 for (ForbiddenImport forbidden : forbiddenImports) {
                     if (forbidden.pattern() != null && !forbidden.pattern().isBlank()
-                            && addedLine.text().contains(forbidden.pattern())) {
+                            && isImportOf(addedLine.text(), forbidden.pattern())) {
                         violations.add(new Violation(filePath, addedLine.line(), forbidden.pattern(),
                                 forbidden.reason()));
                     }
@@ -35,6 +35,24 @@ public class ConventionChecker {
             }
         }
         return List.copyOf(violations);
+    }
+
+    private static final Pattern IMPORT_STATEMENT = Pattern.compile(
+            "^\\s*(?:import|from|using|require|#include|use)\\b.*");
+
+    /** An import-like line that names the forbidden type or package, not merely a longer name starting like it. */
+    private static boolean isImportOf(String line, String forbidden) {
+        if (!IMPORT_STATEMENT.matcher(line).matches()) {
+            return false;
+        }
+        boolean wordEnd = Character.isJavaIdentifierPart(forbidden.charAt(forbidden.length() - 1));
+        for (int at = line.indexOf(forbidden); at >= 0; at = line.indexOf(forbidden, at + 1)) {
+            int end = at + forbidden.length();
+            if (!wordEnd || end >= line.length() || !Character.isJavaIdentifierPart(line.charAt(end))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public List<Violation> findForbiddenImports(List<DiffFile> diffs,
@@ -55,6 +73,8 @@ public class ConventionChecker {
         });
     }
 
+    private static final Pattern HUNK = Pattern.compile("^@@[^@]*\\+(\\d+)(?:,\\d+)?[^@]*@@.*$");
+
     private static List<AddedLine> parseAddedLines(String unifiedDiff) {
         if (unifiedDiff == null || unifiedDiff.isBlank()) {
             return List.of();
@@ -62,11 +82,10 @@ public class ConventionChecker {
         List<AddedLine> result = new ArrayList<>();
         int currentLine = -1;
         for (String line : unifiedDiff.split("\\r?\\n", -1)) {
-            Matcher hunkMatcher = Pattern.compile("^@@[^@]*\\+(\\d+)(?:,\\d+)?[^@]*@@.*$")
-                    .matcher(line);
+            Matcher hunkMatcher = HUNK.matcher(line);
             if (hunkMatcher.matches()) {
                 currentLine = Integer.parseInt(hunkMatcher.group(1));
-            } else if (line.startsWith("+") && !line.startsWith("+++") && currentLine > 0) {
+            } else if (line.startsWith("+") && currentLine > 0) {
                 result.add(new AddedLine(currentLine, line.substring(1)));
                 currentLine++;
             } else if (line.startsWith("-") && !line.startsWith("---")) {

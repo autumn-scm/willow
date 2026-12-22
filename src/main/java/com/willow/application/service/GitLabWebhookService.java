@@ -6,6 +6,7 @@ import com.willow.application.port.out.WebhookTaskDispatchPort;
 import com.willow.domain.model.RunStatus;
 import com.willow.domain.model.UseCaseType;
 import com.willow.domain.model.WebhookDeduplicationResult;
+import com.willow.domain.port.out.ScmPort;
 import com.willow.domain.port.out.WebhookDeduplicationPort;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,6 +36,7 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
     private final BotIdentity botIdentity;
     private final Pattern botMention;
     private final KpiFeedbackPort kpiFeedbackPort;
+    private ScmPort scmPort;
 
     public GitLabWebhookService(
             WebhookDeduplicationPort deduplicationPort,
@@ -68,18 +70,26 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
         String alternatives = mentionNames.stream().distinct()
                 .map(Pattern::quote)
                 .collect(Collectors.joining("|"));
-        this.botMention = Pattern.compile("(?<![\\w.-])@(?:" + alternatives + ")(?![\\w.-])",
+        this.botMention = Pattern.compile("(?<![\\w.-])@(?:" + alternatives + ")(?![\\w-]|\\.\\w)",
                 Pattern.CASE_INSENSITIVE);
+    }
+
+    /** Used to judge Willow's inline review comments when a merge request is merged or closed. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setScmPort(ScmPort scmPort) {
+        this.scmPort = scmPort;
     }
 
     @Override
     public WebhookIngestionResult ingest(GitLabWebhookEvent event) {
-        if (!botUsername.isBlank() && botUsername.equals(event.username())) {
+        // A pipeline's user is whoever triggered it, and that is Willow itself for pipelines on its own branches;
+        // those results (evidence, auto-fix) must still be processed. Pipeline handling is bounded by the attempt limit.
+        boolean pipelineEvent = "Pipeline Hook".equalsIgnoreCase(event.eventType());
+        if (!pipelineEvent && !botUsername.isBlank() && botUsername.equals(event.username())) {
             LOGGER.info("Ignored GitLab webhook from bot user: event={}, projectId={}, user={}",
                     event.eventType(), event.projectId(), event.username());
             return WebhookIngestionResult.IGNORED;
         }
-        recordKpiFeedback(event);
 
         List<RoutedTask> routedTasks = route(event).stream()
                 .filter(routedTask -> {
@@ -92,12 +102,16 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
                     return false;
                 })
                 .toList();
-        if (routedTasks.isEmpty()) {
+        boolean feedbackRelevant = feedbackRelevant(event);
+        if (routedTasks.isEmpty() && !feedbackRelevant) {
             LOGGER.info("Ignored GitLab webhook (no matching route): event={}, action={}, projectId={}",
                     event.eventType(), event.action(), event.projectId());
             return WebhookIngestionResult.IGNORED;
         }
         if (event.projectId() == null) {
+            if (routedTasks.isEmpty()) {
+                return WebhookIngestionResult.IGNORED;
+            }
             LOGGER.warn("Rejected GitLab webhook: missing projectId (event={})", event.eventType());
             return WebhookIngestionResult.INVALID_REQUEST;
         }
@@ -114,11 +128,19 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
         WebhookDeduplicationResult result = deduplicationPort.claim(
                 deliveryKey,
                 event.projectId(),
-                routedTasks.getFirst().task().useCase(),
+                routedTasks.isEmpty()
+                        ? ("Issue Hook".equalsIgnoreCase(event.eventType())
+                        ? UseCaseType.TRIAGE : UseCaseType.MR_REVIEW)
+                        : routedTasks.getFirst().task().useCase(),
                 semanticKeys);
         if (!result.deliveryClaimed()) {
             LOGGER.info("Ignored duplicate GitLab webhook delivery: event={}, projectId={}, deliveryKey={}",
                     event.eventType(), event.projectId(), deliveryKey);
+            return WebhookIngestionResult.IGNORED;
+        }
+        // Only a delivery that was not seen before counts towards the KPIs, so redeliveries are not counted twice.
+        recordKpiFeedback(event);
+        if (routedTasks.isEmpty()) {
             return WebhookIngestionResult.IGNORED;
         }
 
@@ -132,7 +154,8 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
                         routedTask.semanticKey());
                 continue;
             }
-            dispatchPort.dispatch(task, () -> handle(task));
+            String semanticKey = routedTask.semanticKey();
+            dispatchPort.dispatch(task, () -> handleAndReleaseOnFailure(task, semanticKey));
             LOGGER.info("Received GitLab webhook -> dispatched: event={}, useCase={}, projectId={}, target={}:{}",
                     event.eventType(), task.useCase(), task.projectId(), task.targetType(), task.targetIid());
             dispatched = true;
@@ -150,6 +173,43 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
         }
         return task(task.useCase(), task.projectId(), task.targetType(), task.targetIid(), task.lockKey(),
                 attributes);
+    }
+
+    /** A run that failed must not block the same trigger for days: its semantic key is released. */
+    private RunStatus handleAndReleaseOnFailure(WebhookTask task, String semanticKey) {
+        RunStatus status;
+        try {
+            status = handle(task);
+        } catch (RuntimeException | Error exception) {
+            release(semanticKey);
+            throw exception;
+        }
+        if (status == RunStatus.FAILED || status == RunStatus.BUDGET_EXCEEDED) {
+            release(semanticKey);
+        }
+        return status;
+    }
+
+    private void release(String semanticKey) {
+        if (semanticKey == null) {
+            return;
+        }
+        try {
+            deduplicationPort.release(semanticKey);
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Could not release semantic key {}", semanticKey, exception);
+        }
+    }
+
+    private static boolean feedbackRelevant(GitLabWebhookEvent event) {
+        if ("Issue Hook".equalsIgnoreCase(event.eventType())) {
+            return "update".equalsIgnoreCase(event.action()) && event.labelsChangePresent();
+        }
+        if ("Merge Request Hook".equalsIgnoreCase(event.eventType())) {
+            return "merge".equalsIgnoreCase(event.action()) || "close".equalsIgnoreCase(event.action())
+                    || ("update".equalsIgnoreCase(event.action()) && event.oldRevision() != null);
+        }
+        return false;
     }
 
     private RunStatus handle(WebhookTask task) {
@@ -183,10 +243,40 @@ public class GitLabWebhookService implements WebhookIngestionUseCase {
                     "MR_MERGED", 1.0, null);
         }
         if ("Merge Request Hook".equalsIgnoreCase(event.eventType())
+                && ("merge".equalsIgnoreCase(event.action()) || "close".equalsIgnoreCase(event.action()))
+                && event.mergeRequestIid() != null) {
+            recordCommentOutcomes(event);
+        }
+        if ("Merge Request Hook".equalsIgnoreCase(event.eventType())
                 && event.mergeRequestIid() != null
                 && isHumanPushToBotBranch(event)) {
             kpiFeedbackPort.record(event.projectId(), event.mergeRequestIid(),
                     "MR_HUMAN_EDITED", 1.0, null);
+        }
+    }
+
+    /**
+     * When a merge request ends, each of Willow's inline review comments counts as resolved (the thread was
+     * resolved) or dismissed (it was left open).
+     */
+    private void recordCommentOutcomes(GitLabWebhookEvent event) {
+        if (scmPort == null || botUsername.isBlank()) {
+            return;
+        }
+        try {
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            for (var thread : scmPort.getMergeRequestDiscussions(event.projectId(), event.mergeRequestIid())) {
+                if (thread.filePath() == null || thread.filePath().isBlank()
+                        || !botUsername.equals(thread.authorUsername())
+                        || !seen.add(thread.discussionId())) {
+                    continue;
+                }
+                kpiFeedbackPort.record(event.projectId(), event.mergeRequestIid(),
+                        thread.resolved() ? "COMMENT_RESOLVED" : "COMMENT_DISMISSED", 1.0, null);
+            }
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Could not evaluate review comments of closed merge request: projectId={}, mr=!{}",
+                    event.projectId(), event.mergeRequestIid(), exception);
         }
     }
 

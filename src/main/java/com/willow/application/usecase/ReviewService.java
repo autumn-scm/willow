@@ -189,12 +189,14 @@ public class ReviewService implements WebhookTaskHandler {
                 .toList();
         List<ConventionChecker.Violation> conventionViolations = conventionChecker.findViolations(
                 diffs, forbiddenImports);
+        Set<String> alreadyPosted = existingCommentKeys(task);
+        int conventionComments = 0;
         for (ConventionChecker.Violation violation : conventionViolations) {
-            scmPort.postInlineDiffComment(task.projectId(), task.targetIid(),
-                    mr.headSha(), mr.baseSha(), startSha(mr),
-                    violation.filePath(), violation.newLine(),
-                    botIdentity.name() + " convention violation: `" + violation.pattern() + "`\n\n"
-                            + violation.reason());
+            String body = botIdentity.name() + " convention violation: `" + violation.pattern() + "`\n\n"
+                    + violation.reason();
+            if (postInline(task, mr, alreadyPosted, violation.filePath(), violation.newLine(), body)) {
+                conventionComments++;
+            }
         }
 
         int aiComments = 0;
@@ -212,12 +214,50 @@ public class ReviewService implements WebhookTaskHandler {
                     2048,
                     0.1,
                     "review-standard"));
-            aiComments = postReviewFindings(task, mr, diffs, rules.review(), response.content());
+            aiComments = postReviewFindings(task, mr, diffs, rules.review(), response.content(), alreadyPosted);
         }
         LOGGER.info("MR review completed: projectId={}, mr=!{}, summaryUpdated={}, conventionComments={}, aiComments={}, aiReviewSkipped={}",
-                task.projectId(), task.targetIid(), summaryUpdated, conventionViolations.size(),
+                task.projectId(), task.targetIid(), summaryUpdated, conventionComments,
                 aiComments, aiReviewSkipped);
         return RunStatus.COMPLETED;
+    }
+
+    private static String commentKey(String filePath, String body) {
+        return (filePath == null ? "" : filePath.replace('\\', '/')) + "\n"
+                + (body == null ? "" : body.trim().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT));
+    }
+
+    /** Inline comments already on the merge request, so a new push does not post them again. */
+    private Set<String> existingCommentKeys(WebhookTask task) {
+        Set<String> keys = new LinkedHashSet<>();
+        try {
+            for (var thread : scmPort.getMergeRequestDiscussions(task.projectId(), task.targetIid())) {
+                if (thread.filePath() != null && !thread.filePath().isBlank()) {
+                    keys.add(commentKey(thread.filePath(), thread.body()));
+                }
+            }
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Existing comments unavailable, duplicates are possible: projectId={}, mr=!{}",
+                    task.projectId(), task.targetIid());
+        }
+        return keys;
+    }
+
+    /** Posts one inline comment unless it exists; a comment GitLab refuses does not stop the others. */
+    private boolean postInline(WebhookTask task, MergeRequestDetails mr, Set<String> alreadyPosted,
+                               String filePath, int newLine, String body) {
+        if (!alreadyPosted.add(commentKey(filePath, body))) {
+            return false;
+        }
+        try {
+            scmPort.postInlineDiffComment(task.projectId(), task.targetIid(), mr.headSha(), mr.baseSha(),
+                    startSha(mr), filePath, newLine, body);
+            return true;
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Inline comment could not be posted, continuing: projectId={}, mr=!{}, file={}, line={}, "
+                    + "reason={}", task.projectId(), task.targetIid(), filePath, newLine, exception.getMessage());
+            return false;
+        }
     }
 
     private String syncTrackerAndGetAcceptance(WebhookTask task, MergeRequestDetails mr) {
@@ -245,6 +285,8 @@ public class ReviewService implements WebhookTaskHandler {
 
     private static final Pattern CLOSING_REFERENCE = Pattern.compile(
             "(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#(\\d+)");
+    private static final int MAX_DIFF_CHARS = 12_000;
+    private static final int MAX_REVIEW_CHARS = 60_000;
     private static final int MAX_LINKED_ISSUES = 3;
     private static final int MAX_LINKED_CRITERIA_CHARS = 3000;
 
@@ -314,7 +356,7 @@ public class ReviewService implements WebhookTaskHandler {
                 .filter(path -> path.matches("(?i).*(^|/)(test|tests|__tests__)/.*|.*(Test|Tests|IT|Spec)\\.[a-z]+$|.*\\.(test|spec)\\.[a-z]+$"))
                 .toList();
         int additions = diffs.stream().mapToInt(diffFile -> diffFile.additions()).sum();
-        int deletions = diffs.stream().mapToInt(diffFile -> diffFile.additions()).sum();
+        int deletions = diffs.stream().mapToInt(diffFile -> diffFile.deletions()).sum();
         StringBuilder evidence = new StringBuilder();
         evidence.append("Changed files: ").append(diffs.size()).append(" (+").append(additions)
                 .append(" -").append(deletions).append("), excluded from review: ").append(excludedFiles).append('\n');
@@ -353,7 +395,9 @@ public class ReviewService implements WebhookTaskHandler {
         if (!description.isBlank() && description.contains(summaryMarker)) {
             return false;
         }
-        ModelResponse response = promptPipeline.complete(new PromptInput(
+        ModelResponse response;
+        try {
+            response = promptPipeline.complete(new PromptInput(
                 UseCaseType.MR_REVIEW,
                 "Generate a concise merge request summary with exactly these sections: What, Why, Risks. "
                         + "Do not write about tests, checks, cost or run time: the merge request's "
@@ -368,6 +412,12 @@ public class ReviewService implements WebhookTaskHandler {
                 700,
                 0.2,
                 "summary"));
+        } catch (com.willow.domain.model.ModelOutputRejectedException exception) {
+            // An answer cut off at the output limit is not posted; without the marker the next push tries again.
+            LOGGER.warn("MR summary skipped: projectId={}, mr=!{}, reason={}",
+                    task.projectId(), task.targetIid(), exception.getMessage());
+            return false;
+        }
         String summary = valueOrEmpty(response.content()).trim();
         if (summary.isEmpty()) {
             throw new IllegalArgumentException("Summary model returned an empty response");
@@ -383,7 +433,8 @@ public class ReviewService implements WebhookTaskHandler {
                                    MergeRequestDetails mr,
                                    List<DiffFile> diffs,
                                    RepositoryRules.Review review,
-                                   String content) {
+                                   String content,
+                                   Set<String> alreadyPosted) {
         if (review.maxInlineComments() <= 0) {
             return 0;
         }
@@ -391,7 +442,13 @@ public class ReviewService implements WebhookTaskHandler {
             throw new IllegalArgumentException("Review model returned an empty response");
         }
         try {
-            JsonNode root = objectMapper.readTree(content);
+            String trimmed = content.strip();
+            int arrayStart = trimmed.indexOf('[');
+            int objectStart = trimmed.indexOf('{');
+            JsonNode root = arrayStart >= 0 && (objectStart < 0 || arrayStart < objectStart)
+                    && trimmed.lastIndexOf(']') > arrayStart
+                    ? objectMapper.readTree(trimmed.substring(arrayStart, trimmed.lastIndexOf(']') + 1))
+                    : ModelJson.parse(objectMapper, content);
             JsonNode findings = root.isArray() ? root : root.path("findings");
             if (!findings.isArray()) {
                 throw new IllegalArgumentException("Review model response must contain a findings JSON array");
@@ -422,15 +479,11 @@ public class ReviewService implements WebhookTaskHandler {
                         || !conventionChecker.containsAddedLine(diffs, filePath, newLine)) {
                     continue;
                 }
-                String normalizedComment = comment.trim().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
-                String findingKey = filePath.replace('\\', '/') + "\n" + normalizedComment;
-                if (!postedFindingKeys.add(findingKey)) {
+                if (!postedFindingKeys.add(commentKey(filePath, comment))) {
                     continue;
                 }
-                scmPort.postInlineDiffComment(task.projectId(), task.targetIid(),
-                        mr.headSha(), mr.baseSha(), startSha(mr),
-                        filePath, newLine, comment);
-                if (++posted >= review.maxInlineComments()) {
+                if (postInline(task, mr, alreadyPosted, filePath, newLine, comment)
+                        && ++posted >= review.maxInlineComments()) {
                     break;
                 }
             }
@@ -488,8 +541,12 @@ public class ReviewService implements WebhookTaskHandler {
         content.append("Evidence:\n").append(valueOrEmpty(evidence)).append('\n');
         for (DiffFile diff : diffs) {
             content.append("\n<diff file=\"").append(escapeAttribute(filePath(diff))).append("\">\n")
-                    .append(numberedUnifiedDiff(diff.unifiedDiff()))
+                    .append(FixPrompts.clip(numberedUnifiedDiff(diff.unifiedDiff()), MAX_DIFF_CHARS))
                     .append("\n</diff>");
+            if (content.length() > MAX_REVIEW_CHARS) {
+                content.append("\n[remaining files omitted: the merge request is too large for one review]");
+                break;
+            }
         }
         return content.toString();
     }
@@ -506,13 +563,13 @@ public class ReviewService implements WebhookTaskHandler {
             if (hunk.matches()) {
                 newLine = Integer.parseInt(hunk.group(1));
                 numbered.append(line);
-            } else if (newLine > 0 && line.startsWith("+") && !line.startsWith("+++")) {
+            } else if (newLine > 0 && line.startsWith("+")) {
                 numbered.append("+ [new line ").append(newLine++).append("] ")
                         .append(line.substring(1));
             } else if (newLine > 0 && line.startsWith(" ")) {
                 numbered.append("  [new line ").append(newLine++).append("] ")
                         .append(line.substring(1));
-            } else if (newLine > 0 && line.startsWith("-") && !line.startsWith("---")) {
+            } else if (newLine > 0 && line.startsWith("-")) {
                 numbered.append("- [removed] ").append(line.substring(1));
             } else {
                 numbered.append(line);

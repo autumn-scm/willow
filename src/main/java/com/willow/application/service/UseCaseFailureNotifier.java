@@ -94,6 +94,11 @@ public class UseCaseFailureNotifier {
         if (cause == null) {
             return "an unexpected error occurred.";
         }
+        String friendly = friendlyEditFailure(cause);
+        if (friendly != null) {
+            LOGGER.warn("Reason shown to the user was shortened; full reason: {}", cause.getMessage());
+            return sanitizeReason(projectId, friendly);
+        }
         String primary = normalizeWhitespace(cause.getMessage());
         if (!primary.isBlank()) {
             return sanitizeReason(projectId, primary);
@@ -102,6 +107,24 @@ public class UseCaseFailureNotifier {
         String nestedMessage = nested == null ? "" : normalizeWhitespace(nested.getMessage());
         String fallback = nestedMessage.isBlank() ? cause.getClass().getSimpleName() : nestedMessage;
         return sanitizeReason(projectId, fallback);
+    }
+
+    private static final java.util.regex.Pattern EDIT_FAILURE = java.util.regex.Pattern.compile(
+            "^\\s*(?:([^\\s:]+):\\s*)?Edit \\d+: the (?:search text|anchor) (?:was not found|matches \\d+ places).*",
+            java.util.regex.Pattern.DOTALL);
+
+    /** The edit mechanics ("Edit 1", search lines, file excerpts) mean nothing to a reviewer; they stay in the log. */
+    private static String friendlyEditFailure(Throwable cause) {
+        if (cause == null || cause.getMessage() == null) {
+            return null;
+        }
+        java.util.regex.Matcher matcher = EDIT_FAILURE.matcher(cause.getMessage());
+        if (!matcher.matches()) {
+            return null;
+        }
+        String file = matcher.group(1);
+        return "the generated change did not fit the current code" + (file == null ? "" : " of `" + file + "`")
+                + ", so nothing was committed. Please fix this manually or ask again after the code settles.";
     }
 
     public String sanitizeReason(String projectId, String rawReason) {

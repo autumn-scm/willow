@@ -113,7 +113,9 @@ public class TriageService implements WebhookTaskHandler {
         String issueText = injectionGuard.neutralize(issue.title(), task.projectId()) + "\n" + description;
         String normalizedIssueText = issueText.toLowerCase(Locale.ROOT);
         Set<String> deterministicLabels = matchingRuleLabels(triageRules.rules(), normalizedIssueText);
-        boolean hasDeterministicTeam = hasLabelWithPrefix(deterministicLabels, TEAM_PREFIX);
+        boolean hasDeterministicTeam = hasLabelWithPrefix(deterministicLabels, TEAM_PREFIX)
+                || hasLabelWithPrefix(new LinkedHashSet<>(issue.labels() == null ? List.of() : issue.labels()),
+                TEAM_PREFIX);
         boolean hasAcceptanceCriteria = containsHeading(description,
                 triageRules.acceptanceCriteriaHeading());
 
@@ -134,17 +136,29 @@ public class TriageService implements WebhookTaskHandler {
             classification = parseClassification(response.content());
         }
 
-        Set<String> labelsToAdd = new LinkedHashSet<>(deterministicLabels);
-        if (!hasLabelWithPrefix(labelsToAdd, TEAM_PREFIX)) {
+        // Labels already on the issue (set by a person or an earlier triage) are never doubled or contradicted.
+        Set<String> existing = new LinkedHashSet<>(issue.labels() == null ? List.of() : issue.labels());
+        Set<String> labelsToAdd = new LinkedHashSet<>();
+        for (String label : deterministicLabels) {
+            if (!(isPrefixed(label, TEAM_PREFIX) && hasLabelWithPrefix(existing, TEAM_PREFIX))
+                    && !(isPrefixed(label, PRIORITY_PREFIX) && hasLabelWithPrefix(existing, PRIORITY_PREFIX))
+                    && !(isPrefixed(label, TYPE_PREFIX) && hasLabelWithPrefix(existing, TYPE_PREFIX))) {
+                labelsToAdd.add(label);
+            }
+        }
+        if (hasLabelWithPrefix(existing, TEAM_PREFIX)) {
+            hasDeterministicTeam = true;
+        }
+        if (!hasLabelWithPrefix(labelsToAdd, TEAM_PREFIX) && !hasLabelWithPrefix(existing, TEAM_PREFIX)) {
             addIfValid(labelsToAdd, classification == null ? null : classification.teamLabel(), TEAM_PREFIX);
             if (!hasLabelWithPrefix(labelsToAdd, TEAM_PREFIX)) {
                 labelsToAdd.add(triageRules.defaultTeamLabel());
             }
         }
-        if (!hasLabelWithPrefix(labelsToAdd, TYPE_PREFIX)) {
+        if (!hasLabelWithPrefix(labelsToAdd, TYPE_PREFIX) && !hasLabelWithPrefix(existing, TYPE_PREFIX)) {
             addIfValid(labelsToAdd, classification == null ? null : classification.typeLabel(), TYPE_PREFIX);
         }
-        if (!hasLabelWithPrefix(labelsToAdd, PRIORITY_PREFIX)) {
+        if (!hasLabelWithPrefix(labelsToAdd, PRIORITY_PREFIX) && !hasLabelWithPrefix(existing, PRIORITY_PREFIX)) {
             addIfValid(labelsToAdd, classification == null ? null : classification.priorityLabel(), PRIORITY_PREFIX);
         }
 
@@ -161,10 +175,16 @@ public class TriageService implements WebhookTaskHandler {
                 && classification != null
                 && !classification.hasAcceptanceCriteria()
                 && !classification.suggestedAcceptanceCriteria().isEmpty()) {
+            String draftMarker = botIdentity.marker("ac-draft");
+            if (scmPort.hasIssueCommentContaining(task.projectId(), task.targetIid(), draftMarker)) {
+                LOGGER.info("Acceptance criteria already drafted: projectId={}, issue=#{}",
+                        task.projectId(), task.targetIid());
+            } else {
             scmPort.postIssueComment(task.projectId(), task.targetIid(),
-                    acceptanceCriteriaComment(triageRules.acceptanceCriteriaHeading(),
+                    draftMarker + "\n" + acceptanceCriteriaComment(triageRules.acceptanceCriteriaHeading(),
                             classification.suggestedAcceptanceCriteria()));
             draftedAcceptanceCriteria = true;
+            }
         }
         LOGGER.info("Triage completed: projectId={}, issue=#{}, mode={}, addedLabels={}, acDrafted={}",
                 task.projectId(), task.targetIid(),
@@ -196,8 +216,13 @@ public class TriageService implements WebhookTaskHandler {
                 && description.toLowerCase(Locale.ROOT).contains(heading.toLowerCase(Locale.ROOT));
     }
 
+    private static boolean isPrefixed(String label, String prefix) {
+        return label != null && label.toLowerCase(Locale.ROOT).startsWith(prefix);
+    }
+
     private static boolean hasLabelWithPrefix(Set<String> labels, String prefix) {
-        return labels.stream().anyMatch(label -> label != null && label.startsWith(prefix));
+        return labels.stream().anyMatch(label -> label != null
+                && label.toLowerCase(Locale.ROOT).startsWith(prefix));
     }
 
     private static void addIfValid(Set<String> labels, String label, String expectedPrefix) {
@@ -218,7 +243,7 @@ public class TriageService implements WebhookTaskHandler {
             throw new IllegalArgumentException("Triage model returned an empty classification");
         }
         try {
-            JsonNode json = objectMapper.readTree(content);
+            JsonNode json = ModelJson.parse(objectMapper, content);
             if (json == null || !json.isObject()) {
                 throw new IllegalArgumentException("Triage model response must be a JSON object");
             }

@@ -1,9 +1,5 @@
 # Willow — Technical Design & Implementation Specification
 
-> **Document Purpose:** This document is the single source of truth for AI coding agents and engineers incrementally implementing **Willow** from scratch in Java. Every module, port, embedded SQLite schema, configuration schema, prompt contract, and use-case workflow is specified here so that implementation can proceed deterministically without external dependencies on **Fir** or **Aspen**, and without requiring an external database server.
-
----
-
 ## Table of Contents
 
 1. [Project Context & Business Requirements](#1-project-context--business-requirements)
@@ -32,7 +28,7 @@ While the broader Autumn SCM concept includes Rust-based workspace isolation (_F
 
 - **Stateless Atomic Execution:** Instead of persisting heavy JSONB webhook payloads or resuming half-finished multi-step state machines after a crash, each webhook triggers an **atomic run on a Java 25 Virtual Thread**. If a container restarts mid-run, the run simply fails cleanly and can be re-triggered via the configured bot mention or webhook retry, avoiding half-posted duplicate comments.
 - **Zero External Database Infrastructure:** Uses a single embedded **SQLite** file (`willow.db`, WAL mode) solely for webhook idempotency (`processed_events`) and durable KPI/cost metrics (`kpi_logs` + `kpi_feedback_events`). Forge state (such as whether the bot already posted an MR summary or security report) is read directly from GitLab using hidden HTML markers (e.g., `<!-- <bot-slug>-summary -->`).
-- **Direct Forge API Integration:** All Git operations (reading diffs/files, creating branches, committing patches, opening MRs, reading CI job logs) are executed directly through the **GitLab REST API** (`ScmPort`).
+- **Direct Forge API Integration:** All Git operations (reading diffs/files, creating branches, committing patches, opening MRs, reading CI job logs) are executed directly through the **GitLab REST API** (`ScmPort`). List endpoints (diffs, discussions, commits, jobs) are read page by page, so merge requests with more than 20 files or discussions are seen completely.
 - **CI & Ephemeral Security Scans:** Test verification relies on **GitLab CI pipelines** on `<bot-slug>/*` branches (paired with UC5). Security scanners (**Semgrep**, **Gitleaks**, **Trivy**) run in ephemeral temp directories inside the container and are immediately deleted.
 
 ### 1.3 Non-Negotiable Engineering Constraints (Colruyt Brief)
@@ -118,7 +114,7 @@ Enforce strict package boundaries (verify with ArchUnit tests):
 - **Embedded Storage:** **SQLite** (`org.xerial:sqlite-jdbc`) stored on a persistent Docker volume (`/data/willow.db`) with `PRAGMA journal_mode=WAL;` and `PRAGMA busy_timeout=5000;`.
 - **Migrations:** Flyway (`classpath:db/migration`) with SQLite support.
 - **HTTP Client:** Spring `RestClient` backed by JDK `HttpClient` (Virtual Thread friendly).
-- **YAML & Markdown:** `jackson-dataformat-yaml` for `.autumn/rules.yaml`; `commonmark-java` for parsing `AGENTS.md`.
+- **YAML & Markdown:** `jackson-dataformat-yaml` for `.autumn/rules.yaml`; `AGENTS.md` is read as plain text (no Markdown parser is used).
 - **Observability:** Micrometer + `opentelemetry-exporter-otlp` + SLF4J structured logging (standard container stdout/stderr for raw debug logs).
 - **Testing:** JUnit 5, AssertJ, WireMock (for GitLab/Jira/LLM HTTP stubs), in-memory/temp-file SQLite, ArchUnit.
 
@@ -144,7 +140,7 @@ willow:
         name: ${WILLOW_BOT_NAME:Willow}
     fixer: # UC2 issue fixing; see section 9
         max-context-files: 8 # files named in the issue that the planner sees up front
-        max-files-per-fix: 10 # a plan touching more files is sent back with a request to split the issue
+        max-files-per-fix: 25 # a plan touching more files is sent back with a request to split the issue
         max-planning-rounds: 3 # planner model calls, including rounds where it asks to read more files
         max-file-requests-per-round: 6
         max-tree-paths: 400 # repository paths listed to the planner, best keyword matches first
@@ -156,10 +152,20 @@ willow:
         max-completion-rounds: 2 # times the fix is checked against the issue and extended with what is missing; 0 = off
         completion-budget-share: 0.3 # share of the budget left after planning kept back for those checks and changes
     security:
-        gitlab-webhook-secret: ${GITLAB_WEBHOOK_SECRET}
+        gitlab-webhook-secret: ${GITLAB_WEBHOOK_SECRET:}
         jira-webhook-secret: ${JIRA_WEBHOOK_SECRET:}
+        gitlab-webhook-signing-token: ${GITLAB_WEBHOOK_SIGNING_TOKEN:} # optional: verifies GitLab's HMAC `webhook-signature` header
         temp-workspace-root: ${WILLOW_TEMP_DIR:/tmp/willow-workspaces}
         bot-username: ${GITLAB_BOT_USERNAME:}
+    gitlab:
+        base-url: ${GITLAB_BASE_URL:https://gitlab.com/api/v4}
+        private-token: ${GITLAB_PRIVATE_TOKEN:}
+    jira:
+        enabled: ${JIRA_ENABLED:false}
+        base-url: ${JIRA_BASE_URL:}
+        username: ${JIRA_USERNAME:}
+        api-token: ${JIRA_API_TOKEN:}
+        acceptance-criteria-field: ${JIRA_ACCEPTANCE_CRITERIA_FIELD:customfield_10000}
     billing:
         currency: EUR
     budgets:
@@ -195,58 +201,54 @@ willow:
                 api-key: ${LLM_GATEWAY_API_KEY:}
         routing:
             # Provider token rates are configured directly in EUR
-            triage:
-                {
+            triage: {
                     provider: local-ollama,
-                    model: "qwen2.5-coder:7b",
-                    costEurPer1mIn: 0.0,
+                    model: "qwen2.5-coder:3b",
+                    costEurPer1mIn: 0.0, # local models cost nothing
                     costEurPer1mOut: 0.0,
                 }
-            summary:
-                {
+            summary: {
                     provider: local-ollama,
-                    model: "qwen2.5-coder:7b",
-                    costEurPer1mIn: 0.0,
+                    model: "qwen2.5-coder:3b",
+                    costEurPer1mIn: 0.0, # local models cost nothing
                     costEurPer1mOut: 0.0,
                 }
-            pipeline-summary:
-                {
+            pipeline-summary: {
                     provider: local-ollama,
-                    model: "qwen2.5-coder:7b",
-                    costEurPer1mIn: 0.0,
+                    model: "qwen2.5-coder:3b",
+                    costEurPer1mIn: 0.0, # local models cost nothing
                     costEurPer1mOut: 0.0,
                 }
-            security-explain:
-                {
+            security-explain: {
                     provider: local-ollama,
-                    model: "qwen2.5-coder:7b",
-                    costEurPer1mIn: 0.0,
+                    model: "qwen2.5-coder:3b",
+                    costEurPer1mIn: 0.0, # local models cost nothing
                     costEurPer1mOut: 0.0,
                 }
-            fix-planning: # UC2: decides which files an issue fix touches; cheap model, no code written
-                {
+            review-standard: {
                     provider: local-ollama,
-                    model: "qwen2.5-coder:7b",
-                    costEurPer1mIn: 0.0,
+                    model: "qwen2.5-coder:3b",
+                    costEurPer1mIn: 0.0, # local models cost nothing
                     costEurPer1mOut: 0.0,
                 }
-            review-standard:
-                {
+            fix-planning: {
                     provider: corporate-gateway,
-                    model: "default-coding-model",
-                    costEurPer1mIn: 0.9,
-                    costEurPer1mOut: 2.8,
+                    model: "gemini-3.1-flash-lite",
+                    costEurPer1mIn: 0.5,
+                    costEurPer1mOut: 1.5,
+                    # Optional, OpenAI-compatible providers only: reasoningEffort none | minimal | low | medium | high.
+                    # Reasoning models spend hidden tokens from the same output limit; the allowance adds output
+                    # tokens on top of the answer limit for them (the run budget still caps the total).
+                    reasoningTokenAllowance: 8000,
                 }
             fixing: {
                     provider: corporate-gateway,
-                    model: "strong-coding-model",
-                    costEurPer1mIn: 2.8,
-                    costEurPer1mOut: 13.8,
-                    # Optional, OpenAI-compatible providers only: none | minimal | low | medium | high.
-                    # Reasoning models spend hidden tokens from the same output limit; keep it low for fixes.
-                    reasoningEffort: low,
-                    # Optional: extra output tokens on top of the answer limit, for hidden reasoning. Some gateways
-                    # ignore reasoningEffort, and reasoning then eats the whole limit before the JSON starts.
+                    model: "gemini-3.1-flash-lite",
+                    costEurPer1mIn: 0.5,
+                    costEurPer1mOut: 1.5,
+                    # Optional, OpenAI-compatible providers only: reasoningEffort none | minimal | low | medium | high.
+                    # Reasoning models spend hidden tokens from the same output limit; the allowance adds output
+                    # tokens on top of the answer limit for them (the run budget still caps the total).
                     reasoningTokenAllowance: 16000,
                 }
     scanners:
@@ -300,7 +302,7 @@ CREATE TABLE kpi_feedback_events (
     id TEXT PRIMARY KEY,                         -- Application-generated UUIDv7 string
     project_id TEXT NOT NULL,
     target_iid TEXT,
-    metric_type TEXT NOT NULL,                   -- 'TRIAGE_OVERRIDDEN' | 'COMMENT_RESOLVED' | 'COMMENT_DISMISSED' | 'MR_MERGED' | 'GUARDRAIL_REDACTION' (also 'MR_HUMAN_EDITED')
+    metric_type TEXT NOT NULL,                   -- 'TRIAGE_OVERRIDDEN' | 'COMMENT_RESOLVED' | 'COMMENT_DISMISSED' | 'MR_MERGED' | 'GUARDRAIL_REDACTION' | 'MR_HUMAN_EDITED' | 'GITLEAKS_LEAK'
     metric_value REAL NOT NULL DEFAULT 1.0,
     detail_tag TEXT,                             -- e.g. 'GITLAB_TOKEN', 'team::payments' (never stores secrets)
     recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -308,11 +310,19 @@ CREATE TABLE kpi_feedback_events (
 
 CREATE INDEX idx_kpi_feedback_project_time ON kpi_feedback_events (project_id, recorded_at DESC);
 
+-- 4. Durable, bounded count of automatic pipeline-fix attempts per merge request
+CREATE TABLE pipeline_fix_attempts (
+    project_id TEXT NOT NULL,
+    merge_request_iid TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    PRIMARY KEY (project_id, merge_request_iid)
+);
+
 ```
 
-Migration `V2__run_steps_and_gitlab_links.sql` adds `item_type`, `item_iid`, `project_path` and `project_web_url` to `kpi_logs`, and a `kpi_run_steps` table with one row per outbound model or tool call (operation, status, error type, model, tokens, EUR cost, duration). It is a log for the dashboard drill-down, not a checkpoint store: runs are never resumed from it, and it holds no arguments, prompts or responses.
+Migration `V2__run_steps_and_gitlab_links.sql` adds `item_type`, `item_iid`, `project_path` and `project_web_url` to `kpi_logs`, and, for fix-rate reporting, `proposed_merge_request_iid` (the MR a run opened or committed to) and `fix_attempt` (1 when the run tried to fix code). It also adds a `kpi_run_steps` table with one row per outbound model or tool call (operation, status, error type, model, tokens, EUR cost, duration). It is a log for the dashboard drill-down, not a checkpoint store: runs are never resumed from it, and it holds no arguments, prompts or responses.
 
-_(Note: A lightweight daily `@Scheduled` cleanup job deletes rows from `processed_events` older than 7 days to keep `willow.db` tiny.)_
+_(Note: a daily `@Scheduled` job, `ProcessedEventsCleanup`, deletes rows from `processed_events` older than 7 days to keep `willow.db` tiny. A semantic key is also released as soon as its run ends `FAILED` or `BUDGET_EXCEEDED`, so a failed run can be triggered again, for example by adding the `ready` label again.)_
 
 ---
 
@@ -324,7 +334,7 @@ _(Note: A lightweight daily `@Scheduled` cleanup job deletes rows from `processe
 - `RunStatus` (enum): `COMPLETED`, `SKIPPED`, `FAILED`, `BUDGET_EXCEEDED`
 - `RiskLevel` (enum): `LOW`, `MEDIUM`, `HIGH`, `CRITICAL`
 - `IssueDetails`: `id`, `iid`, `projectId`, `title`, `description`, `authorUsername`, `labels`, `state`, `webUrl`
-- `MergeRequestDetails`: `id`, `iid`, `projectId`, `title`, `description`, `sourceBranch`, `targetBranch`, `headSha`, `baseSha`, `draft`, `authorUsername`, `labels`, `state`, `webUrl`
+- `MergeRequestDetails`: `id`, `iid`, `projectId`, `title`, `description`, `sourceBranch`, `targetBranch`, `headSha`, `baseSha`, `startSha`, `draft`, `authorUsername`, `labels`, `state`, `webUrl`
 - `DiffFile`: `oldPath`, `newPath`, `newFile`, `deletedFile`, `renamedFile`, `unifiedDiff`, `additions`, `deletions`
 - `DiscussionThread`: `discussionId`, `noteId`, `authorUsername`, `body`, `filePath` (nullable), `newLine` (nullable), `resolved`
 - `FileChange`: `filePath`, `action` (`CREATE`, `UPDATE`, `DELETE`), `content`
@@ -353,6 +363,12 @@ public interface ScmPort {
 
     Optional<String> getFileContent(String projectId, String filePath, String ref);
     String getDefaultBranch(String projectId);
+    Optional<String> findOpenMergeRequestIidBySourceBranch(String projectId, String sourceBranch);
+    boolean hasOpenIssueFixMergeRequest(String projectId, String branchPrefix);
+    boolean hasOpenMergeRequestTargeting(String projectId, String targetBranch, String sourceBranchPrefix);
+    boolean hasIssueCommentContaining(String projectId, String issueIid, String text); // e.g. a hidden marker
+    void updateMergeRequestComment(String projectId, String mrIid, String noteId, String markdownBody);
+    Optional<PipelineEvidence> getPipelineEvidence(String projectId, String pipelineId); // tests and jobs of a pipeline
     List<String> listRepositoryFiles(String projectId, String ref, int maxPaths); // file paths only; may be incomplete
     void createBranch(String projectId, String branchName, String sourceRef);
     String commitChanges(String projectId, String branchName, String commitMessage, List<FileChange> changes);
@@ -391,7 +407,8 @@ public record PromptRequest(
     String userPrompt,       // MUST already be redacted by GuardrailsService
     boolean expectJson,
     int maxOutputTokens,
-    double temperature
+    double temperature,
+    String modelRoute        // named route from willow.models.routing; null = the route mapped to the use case
 ) {}
 
 public record ModelResponse(
@@ -419,7 +436,7 @@ public interface SecurityScannerPort {
 
 ## 6. Configuration & Repository Rules Specification (`.autumn/rules.yaml` & `AGENTS.md`)
 
-Willow reads `.autumn/rules.yaml` and `AGENTS.md` from the target repository's default branch via `ScmPort.getFileContent(...)` with a short in-memory TTL cache (e.g., Caffeine / `ConcurrentHashMap` with 5-minute expiry) so no DB table is needed for rules.
+Willow reads `.autumn/rules.yaml` and `AGENTS.md` from the target repository's default branch via `ScmPort.getFileContent(...)` with a short in-memory TTL cache (a `ConcurrentHashMap` with 5-minute expiry; no cache library) so no DB table is needed for rules.
 
 ### 6.1 `.autumn/rules.yaml` Schema
 
@@ -516,7 +533,7 @@ Every prompt constructed by `PromptPipeline` **must** pass through `GuardrailsSe
 ### 7.2 Prompt Injection Defense (`PromptPipeline`)
 
 - Never concatenate raw issue descriptions, MR titles, diffs, or comment bodies directly into the `systemPrompt`.
-- Always place external forge data inside explicit XML boundaries in `userPrompt`:
+- Always place external forge data inside explicit XML boundaries in `userPrompt`. Only text that could end the sandbox or pass for the prompt's structure (a closing `untrusted_forge_content` or `repository_guidelines` tag, or `<system>`, `<assistant>`-style role tags) is escaped; source code, diffs and logs are otherwise sent as they are, because entity-escaping them would make the model copy `&lt;` into edits that then no longer match the real file. Redaction (7.1) does not rewrite code-like values such as `token = request.getHeader(...)` or repository paths, for the same reason; edits that contain a `[REDACTED_...]` placeholder are rejected:
 
 ```xml
 <untrusted_forge_content source="gitlab_issue">
@@ -540,13 +557,13 @@ Every prompt constructed by `PromptPipeline` **must** pass through `GuardrailsSe
 ### 8.1 Webhook Mapping & Idempotency (`WebhookController`, `GitLabWebhookService`)
 
 - **Endpoint:** `POST /api/webhooks/gitlab`
-- Verify `X-Gitlab-Token` header using constant-time comparison (`MessageDigest.isEqual`). Return `401` on mismatch.
+- Verify the `X-Gitlab-Token` header using constant-time comparison (`MessageDigest.isEqual`), or, when GitLab sends a `webhook-signature` header, its HMAC-SHA256 signature (`webhook-id`, `webhook-timestamp` within five minutes, signing token `willow.security.gitlab-webhook-signing-token`). Return `401` on mismatch.
 - `WebhookController` handles HTTP authentication, maps the GitLab JSON payload to an application event, and delegates to `WebhookIngestionUseCase`. `GitLabWebhookService` owns bot filtering, event routing, deduplication orchestration, and task-handler lookup; the controller maps the use-case result to `202`, `200`, or `400`.
-- Ignore events authored by the configured bot user (`willow.security.bot-username`) in the application service to prevent infinite comment/commit loops. Ignore issue updates caused only by label changes for triage, so the bot's own label assignments cannot retrigger the LLM.
+- Ignore events authored by the configured bot user (`willow.security.bot-username`) in the application service to prevent infinite comment/commit loops. `Pipeline Hook` events are the exception: a pipeline's user is whoever triggered it, which for Willow's own branches is Willow, and their results (evidence block, auto-fix) must still be processed; pipeline fixes are bounded by `max-pipeline-fix-attempts`. Ignore issue updates caused only by label changes for triage, so the bot's own label assignments cannot retrigger the LLM.
 - **Two-Layer Deduplication (SQLite `processed_events`):**
 
 1. **Webhook Delivery ID:** Check `GITLAB:<X-Gitlab-Event-UUID>` (fallback: SHA-256 of raw request body). If already present, return `200 OK` immediately.
-2. **Semantic Action Keys:** For commit-driven MR events, also check `MR_REVIEW:<projectId>:<mrIid>:<headSha>` and `SECURITY_CHECK:<projectId>:<mrIid>:<headSha>` so simultaneous deliveries never trigger duplicate runs on the same commit. For issue fixing, use `ISSUE_FIX:<projectId>:<issueIid>`; for comment fixes, use `COMMENT_FIX:<projectId>:<mrIid>:<noteId>` when the GitLab note ID is present. These keys suppress duplicate semantic work even when GitLab sends distinct delivery IDs and are subject to the same seven-day cleanup as delivery keys. Separately, comment-fix proposal branches are keyed by discussion ID so distinct mentions in one thread reuse its open proposal MR rather than opening one per note.
+2. **Semantic Action Keys:** For commit-driven MR events, also check `MR_REVIEW:<projectId>:<mrIid>:<headSha>` and `SECURITY_CHECK:<projectId>:<mrIid>:<headSha>` so simultaneous deliveries never trigger duplicate runs on the same commit. For issue fixing, use `ISSUE_FIX:<projectId>:<issueIid>`; for comment fixes, use `COMMENT_FIX:<projectId>:<mrIid>:<noteId>` when the GitLab note ID is present. Feedback KPIs (`TRIAGE_OVERRIDDEN`, `MR_MERGED`, `MR_HUMAN_EDITED`, `COMMENT_RESOLVED`/`COMMENT_DISMISSED`) are recorded only for a delivery that was not seen before. These keys suppress duplicate semantic work even when GitLab sends distinct delivery IDs and are subject to the same seven-day cleanup as delivery keys. Separately, comment-fix proposal branches are keyed by discussion ID so distinct mentions in one thread reuse its open proposal MR rather than opening one per note.
 
 - **Routing Rules (`X-Gitlab-Event`):**
 
@@ -562,11 +579,11 @@ Every prompt constructed by `PromptPipeline` **must** pass through `GuardrailsSe
 
 3. `Note Hook` (`noteable_type == "MergeRequest"` and `note` contains a standalone mention of the configured bot slug or exact configured GitLab username, case-insensitively):
 
-- Dispatch `COMMENT_FIX` only when `action` is `"create"` or absent for older GitLab payloads; ignore note edits/deletions. A standalone mention must not match an email or a longer handle containing the configured name. Use `COMMENT_FIX:<projectId>:<mrIid>:<noteId>` for semantic deduplication when `noteId` is available. The task lock is `gitlab:<projectId>:mr:<mrIid>`.
+- Dispatch `COMMENT_FIX` only when `action` is `"create"` or absent for older GitLab payloads; ignore note edits/deletions. A standalone mention must not match an email or a longer handle containing the configured name; a trailing full stop or comma ("thanks @willow.") is allowed. Use `COMMENT_FIX:<projectId>:<mrIid>:<noteId>` for semantic deduplication when `noteId` is available. The task lock is `gitlab:<projectId>:mr:<mrIid>`.
 
-4. `Pipeline Hook` (`object_attributes.status == "failed"` and `merge_request != null`):
+4. `Pipeline Hook` (`object_attributes.status` is `failed` or `success`; the pipeline belongs to a merge request, or its `ref` is the source branch of one that is open):
 
-- Dispatch `PIPELINE_FIX` (`lockKey = "gitlab:" + projectId + ":mr:" + mrIid`). A `success` pipeline is dispatched the same way, but only refreshes the MR's evidence block (section 8.3) and ends `SKIPPED`.
+- Dispatch `PIPELINE_FIX` (`lockKey = "gitlab:" + projectId + ":mr:" + mrIid`). A `success` pipeline is dispatched the same way, but only refreshes the MR's evidence block (section 8.3) and ends `SKIPPED`; like pipelines that belong to no open MR, it leaves a `SKIPPED` row in `kpi_logs`.
 
 ### 8.2 Per-Target Locking & Atomic Virtual Thread Execution (`AtomicTaskDispatcher`)
 
@@ -605,21 +622,20 @@ Instead of storing review/security state in a local database, the bot embeds inv
 - Acceptance criteria are missing and `auto_draft_acceptance_criteria == true`.
 - Request structured JSON: `{ "teamLabel": "...", "typeLabel": "...", "priorityLabel": "...", "reasoning": "...", "hasAcceptanceCriteria": boolean, "suggestedAcceptanceCriteria": ["..."] }`.
 
-4. **Apply Updates & Log KPI:** Call `ScmPort.updateIssueLabels(...)`. If `hasAcceptanceCriteria == false` and `suggestedAcceptanceCriteria` is non-empty, post a comment inviting a human to review/copy the drafted criteria and add label `<bot-slug>::ready` once confirmed. Record `COMPLETED` in `kpi_logs`.
+4. **Apply Updates & Log KPI:** Labels already on the issue win: no second `team::*`, `type::*` or `priority::*` label is added, and an issue that already has a team label does not get the default one. Call `ScmPort.updateIssueLabels(...)`. If `hasAcceptanceCriteria == false` and `suggestedAcceptanceCriteria` is non-empty, post a comment (carrying the hidden marker `<!-- <bot-slug>-ac-draft -->`, so later edits of the issue do not post it again) inviting a human to review/copy the drafted criteria and add label `<bot-slug>::ready` once confirmed. Record `COMPLETED` in `kpi_logs`.
 
 ### UC2: Issue Fixing (`FixerService.fixIssue`)
 
 1. **Pre-condition:** Issue has label `<bot-slug>::ready` and is not closed. (Check via GitLab API that no open `<bot-slug>/issue-<iid>-*` MR already exists to stay idempotent.)
-2. **Gather Context:** Fetch issue details, acceptance criteria, `AGENTS.md`, and up to `willow.fixer.max-context-files` relevant repository files (default 8, configured in `application.yml`) via `ScmPort.getFileContent` based on file paths/class names mentioned in the issue or acceptance criteria. These files seed the plan; they are not the only files the fix may touch. Willow also looks for the types they and the issue use: a capitalised word that is the name of exactly one source file in the repository (`ShipmentStatus` for `ShipmentStatus.java`) is loaded as a related, read-only file, one level deep and up to `max-related-files` files. The planner sees them, and each generation step sees those whose type its files or the plan mention, so the model works from the real enum constants and fields instead of guessing.
+2. **Gather Context:** Fetch issue details, acceptance criteria, `AGENTS.md`, and up to `willow.fixer.max-context-files` relevant repository files (default 8, configured in `application.yml`) via `ScmPort.getFileContent` based on file paths mentioned in the issue or acceptance criteria, and on class names that match exactly one file in the repository listing. These files seed the plan; they are not the only files the fix may touch. Willow also looks for the types they and the issue use: a capitalised word that is the name of exactly one source file in the repository (`ShipmentStatus` for `ShipmentStatus.java`) is loaded as a related, read-only file, one level deep and up to `max-related-files` files. The planner sees them, and each generation step sees those whose type its files or the plan mention, so the model works from the real enum constants and fields instead of guessing.
 3. **Plan (cheap model, `fix-planning` route):** The planner sees the issue, a list of repository paths (`ScmPort.listRepositoryFiles`, minus `review.excluded_paths`, ranked by keyword overlap with the issue and cut to `max-tree-paths`) and the seed files. It returns JSON `{ summary, commitMessage, requestFiles, files: [{ path, action, module, instructions }] }`; no code is written. Instead of a plan it may return `requestFiles`: paths from the list that it wants to read. Willow fetches them (at most `max-file-requests-per-round` per round, listed paths only, unreadable ones reported back) and asks again, up to `max-planning-rounds` calls in total; the last round must produce a plan. Planning runs in a budget slice of `planning-budget-share` of the run. A plan with an unsafe, duplicated or excluded path is rejected. A plan that creates a file that already exists, or updates or deletes one that does not, is sent back to the planner with that exact mismatch (and the text of the files that do exist) for one more round; it counts against `max-planning-rounds`, and the run fails only if the last round is still wrong.
-4. **Split instead of attempt:** If the plan lists more than `max-files-per-fix` files (default 10), Willow stops without a branch or MR (`SKIPPED`). It comments on the issue with the planned files grouped by module, asking for the issue to be split into smaller ones, and replaces `<bot-slug>::ready` with `<bot-slug>::needs-split`; a human adds `ready` again to each smaller issue.
+4. **Split instead of attempt:** If the plan lists more than `max-files-per-fix` files (built-in default 10, 25 in the shipped `application.yml`), Willow stops without a branch or MR (`SKIPPED`). It comments on the issue with the planned files grouped by module, asking for the issue to be split into smaller ones, and replaces `<bot-slug>::ready` with `<bot-slug>::needs-split`; a human adds `ready` again to each smaller issue.
 5. **Generate One Step at a Time (`fixing` route):** The plan's files are grouped by `module` (a file without one is its own step); a module of more than 3 files is cut into steps of at most 3, because a model asked for many files in one answer tends to answer for only a few. Each step is one model call with the issue, the plan, the current text of that step's files and a short digest of what earlier steps produced. Each step runs in a budget slice: the run's remaining tokens and EUR divided by the steps left. The model returns edit blocks, not whole files: `UPDATE` carries `edits: [{ search, replace }]`, applied by `EditBlockApplier` (pure Java) in order, each `search` having to match the current file exactly once. If the exact text is not found, it is matched line by line ignoring indentation and trailing whitespace (still exactly once, with the replacement re-indented to the file); if that fails too, the error names the first search line that differs from the file and shows the lines the file really has there, so the retry can correct it; to add code the model can use `{ insertAfter | insertBefore: "<one existing line>", insert: "<new lines>" }`, which only needs that one line to match (exactly once, ignoring indentation) and adds the text next to it, so long multi-line searches with guessed lines are not needed, or `{ insertAtEnd: true, insert: "<new lines>" }`, which adds a method or test before the file's last closing brace and needs no anchor at all; when a search or anchor matches more than once, the error lists each place with the line after it; `CREATE` carries the full `content`; `DELETE` carries nothing. A step must account for every file assigned to it: a file that already does what the plan needs is listed under `unchanged: [{ filePath, reason }]` instead of being given an invented edit, and an edit that leaves a file as it was is answered with that option. On a step's last attempt, a file whose edits still change nothing is treated the same way, with the reason "the proposed edits did not change the file", so one stuck file does not cost the whole fix. Unchanged files are left out of the commit and listed with their reason under "Left unchanged" in the MR description, which otherwise lists only the files actually committed. If no file ends up changed, the run fails and nothing is published. Every created or edited `.java` file is also parsed with the JDK compiler's parser (`JavaSyntaxChecker`: syntax only, no classpath, so type errors are left to CI); a file that no longer parses, such as a method body left without its signature, is refused unless it was already broken before the change. Each file of a step is judged on its own: a file whose change applies is kept, and only the files that are still open (no answer, an edit that cannot be applied, Java that does not parse, or a different action than planned) are asked for again, once (`step-attempts`), with what was wrong with each. Files still open after the last attempt are reported as a gap and the other steps go on; the completeness check sees them and may ask for them again, and if they are still missing at the end they are listed under **Not complete yet**. Only when no file at all could be changed does the run fail, before any branch exists. A change a step gives for a file that the plan assigns to another step is dropped before its edits are applied (that step generates it), so broken edits for it cannot reject the step, and `"action": "UNCHANGED"` (or NONE, SKIP) is read as an `unchanged` entry. (UC4 and UC5 accept the same edit blocks.)
    5b. **Check Completeness (`fix-planning` route):** Before anything is published, the planning model compares the result with the issue description and every acceptance criterion. It sees the issue, the plan, a line diff of each changed file (full text for new files), the files left unchanged and those that could not be changed with their reasons, the related files whose types the issue or the changes name (the first 3,000 characters of each), and the repository file list. For a fix requested in a merge request comment it also sees the merge request's own diff, so it judges the whole branch, not only this round. It lists only clear gaps: not examples ("e.g."), not things to verify, and not items copied from an earlier "Not complete yet" list. It answers `{ complete, missing: [...], files: [...] }`, where `files` has the same shape as a plan and is checked the same way (paths, excluded paths, CREATE only for new files, UPDATE only for existing ones; one correction round). If something is missing, those files are generated as in step 5, against the fix's current text (a file the fix already created or changed is edited further, and a created file stays a CREATE), and the check runs again. This repeats up to `max-completion-rounds` (default 2; `0` turns the check off), and stops early when a check names the same missing items as the check before it although they were worked on, since asking the same model again rarely ends differently. The first generation leaves `completion-budget-share` (default 0.3) of the remaining budget for this; each check runs in a slice of 15% of the run budget, and a round starts only while at least 15% of the run budget is left and the fix stays within `max-files-per-fix`. When the check still finds gaps at a limit, or cannot finish (an unusable answer, a step that fails, a slice that runs out), the fix is published anyway and the MR description lists what is still missing under **Not complete yet** together with the hint to comment `@<bot-slug> implement missing changes` (see UC4) to have the rest done, so a reviewer never mistakes a partial fix for a complete one. Only a run over its own total budget still fails.
 6. **Static & Guardrail Validation:** On the combined result:
 
 - Verify none of the changed files touch `excluded_paths`.
-- Verify new code does not violate `conventions.forbidden_imports` (pure Java regex/AST check).
-- Scan generated content and the plan text with `GuardrailsService` to ensure no secrets were hallucinated/embedded.
+- Verify new code does not violate `conventions.forbidden_imports` (an import-like line naming the type or package) and that generated text holds no secrets or PII (`GuardrailsService.containsSensitiveContent`, which records no KPI event). Only what the change adds is checked: lines that were already in a file are not the model's doing and never reject the fix.
 
 7. **Publish MR:**
 
@@ -634,7 +650,7 @@ Instead of storing review/security state in a local database, the bot embeds inv
 
 - Fetch `MergeRequestDetails` and `List<DiffFile>`.
 - If `mr.draft()` is `true` and `review.skip_draft_mrs == true` -> record `SKIPPED` in `kpi_logs` and return.
-- Filter out `review.excluded_paths`.
+- Filter out `review.excluded_paths`. Path patterns are globs: `*` stays within a path segment, `**` crosses segments, `**/` may match no directory, a pattern without a slash (`pom.xml`, `*.md`) matches the file name at any depth, and `dir/**` covers a directory and everything below it.
 - Compute deterministic `RiskLevel` (`LOW`, `MEDIUM`, `HIGH`) from `risk_rules` (matching paths + total changed lines).
 - Apply risk label (`risk::low`, `risk::medium`, `risk::high`) via `ScmPort.updateMergeRequest(...)`.
 
@@ -652,14 +668,14 @@ Instead of storing review/security state in a local database, the bot embeds inv
 - If all changed files match `skip_ai_review_if_only_paths`, skip LLM review.
 - Otherwise, build prompt with `AGENTS.md`, Jira acceptance criteria, and redacted diffs.
 - Request structured JSON array of findings: `[{ "filePath": "...", "newLine": 42, "severity": "WARN|BUG", "confidence": 0.88, "comment": "..." }]`.
-- Filter findings where `confidence >= min_comment_confidence`, deduplicate matching normalized comments for the same file within the response, cap at `max_inline_comments`, and post via `ScmPort.postInlineDiffComment(...)`.
+- Filter findings where `confidence >= min_comment_confidence`, deduplicate matching normalized comments for the same file within the response, cap at `max_inline_comments`, and post via `ScmPort.postInlineDiffComment(...)`. Comments already on the merge request (same file and text) are not posted again on a later push, and a comment GitLab refuses does not stop the others.
 
 ### UC4: Fixing Review Comments (`FixerService.fixReviewComment`)
 
 1. **Trigger:** A mention of the configured bot identity or GitLab service-account username in an MR discussion thread.
 2. **Read Thread & File:** Fetch the full discussion thread (`ScmPort.getMergeRequestDiscussions`) and `AGENTS.md`. Read the target file from the existing proposal branch when reusing an open proposal; otherwise read it from `mr.sourceBranch()`.
 3. **Generate Fix:** Prompt `ModelPort` (`fixing` route) with the conversation history and current file content to produce updated `FileChange` entries.
-4. **Validate & Propose:** Run forbidden-import and secret checks. Where the result goes depends on whose MR it is. On the bot's own MR (source branch starts with `<bot-slug>/`) the fix is committed straight to that branch, since the MR is already a proposal, and the bot replies in the thread. Otherwise: derive a stable bot branch from the MR IID and discussion ID. If an open proposal MR already uses that branch and targets `mr.sourceBranch()`, load the current file from that proposal branch and commit the follow-up there; otherwise create the branch from `mr.sourceBranch()` and open a proposal MR targeting the original source branch. Reply in the discussion thread with the opened or updated proposal MR link and explanation; never commit directly to someone else's source branch.
+4. **Validate & Propose:** Run forbidden-import and secret checks. Where the result goes depends on whose MR it is. On the bot's own MR (source branch starts with `<bot-slug>/`) the fix is committed straight to that branch, since the MR is already a proposal, and the bot replies in the thread. Otherwise: derive a stable bot branch from the MR IID and discussion ID. If an open proposal MR already uses that branch and targets `mr.sourceBranch()`, load the current file from that proposal branch and commit the follow-up there; otherwise create the branch from `mr.sourceBranch()` (if that name is taken by an earlier proposal that was merged or closed, a timestamped variant is used) and open a proposal MR targeting the original source branch. Forbidden-import, secret and excluded-path checks apply here and to UC5 as they do to UC2. Reply in the discussion thread with the opened or updated proposal MR link and explanation; never commit directly to someone else's source branch.
 5. **General MR comments:** A mention in a general (non-inline) MR comment, such as _"@<bot-slug> implement missing changes"_, is a request about the whole MR, not one file. It is handled like an issue fix (UC2 steps 3–6: plan, generate step by step, completeness check, validation), starting from the MR branch as it is now. The brief is the comment thread, the MR title and description and the issue it closes (`Closes #<iid>`) with its acceptance criteria. The bot's own lists of missing items (the **Not complete yet** list in the description and the "Still missing after this change" list in its earlier replies) are guesses of an earlier check, not requirements: the planner and the generation steps see the description's list once, marked as possibly wrong, and the completeness check sees neither, so it judges the result against the issue and the human request only and an item an earlier check made up cannot keep coming back. Where the result goes depends on whose MR it is:
     - **The bot's own MR** (source branch starts with `<bot-slug>/`): the change is committed to that branch, since the MR is already a proposal and a second one on top would split the review. The **Not complete yet** list in the description is replaced with what is still missing, or with a note that the follow-up completed it.
     - **Anyone else's MR:** the bot never pushes to their branch. It creates `<bot-slug>/mr-fix-<mrIid>-<discussion-token>` from the source branch and opens a proposal MR targeting it; later mentions in the same thread commit to that proposal.
@@ -713,10 +729,10 @@ Instead of storing review/security state in a local database, the bot embeds inv
 ### 10.1 Tracked KPIs (Colruyt Evaluation Targets)
 
 1. **Cost per Job & per Merged Fix (EUR):** Sum of `kpi_logs.cost_eur` grouped by `use_case`, `project_id`, and ISO week, displayed in **EUR (`€`)**.
-2. **Triage Accuracy:** Ratio of `TRIAGE` runs where human users did _not_ remove Willow's assigned `team::*` or `priority::*` labels within 7 days (tracked via `Issue Hook` label diffing -> `TRIAGE_OVERRIDDEN`).
-3. **Review Usefulness:** Ratio of Willow inline MR comments marked `resolved` vs `dismissed`/deleted (tracked via `Note Hook` / MR state -> `COMMENT_RESOLVED` / `COMMENT_DISMISSED`).
+2. **Triage Accuracy:** Ratio of `TRIAGE` runs where human users did _not_ remove Willow's assigned `team::*` or `priority::*` labels within 7 days (tracked via `Issue Hook` label diffing -> `TRIAGE_OVERRIDDEN`, recorded only when the issue was triaged within the last 7 days).
+3. **Review Usefulness:** Ratio of Willow inline MR comments marked `resolved` vs `dismissed`/deleted (evaluated when a merge request is merged or closed: Willow's inline discussions that are resolved count as `COMMENT_RESOLVED`, those left open as `COMMENT_DISMISSED`; needs `GITLAB_BOT_USERNAME`).
 4. **Fix Rate:** Percentage of the fix MRs Willow opened in the reporting period (`kpi_logs.proposed_merge_request_iid`) that reach `merged` state (`MR_MERGED`, whenever that happens) without anyone else pushing to them (`MR_HUMAN_EDITED`, detected only when `GITLAB_BOT_USERNAME` is set). **Cost per merged fix** is the cost of all runs on those MRs, plus the period's fix runs that produced no MR, divided by the MRs counted as merged. Both are empty when the divisor is zero.
-5. **Guardrail Effectiveness:** Count of redacted secrets/PII (`GUARDRAIL_REDACTION`) and `0` leaked secrets verified by Gitleaks.
+5. **Guardrail Effectiveness:** Count of redacted secrets/PII (`GUARDRAIL_REDACTION`) and the secrets Gitleaks finds in merge requests (`GITLEAKS_LEAK`, recorded by the security check).
 
 ### 10.2 Dashboard Endpoints (`DashboardController`)
 
@@ -725,20 +741,3 @@ Instead of storing review/security state in a local database, the bot embeds inv
 - `GET /api/metrics/summary?projectId=...&weeks=4` — JSON API for external reporting (all monetary figures in EUR).
 - Micrometer gauges/counters exported via `/actuator/prometheus` and OTLP for Colruyt's Grafana/Kibana.
 - OpenTelemetry exports a `willow.task` span for each atomic run and child spans for every model, SCM, tracker, and security-scanner port call. Spans record operation, use case, token/cost/duration totals, and an explicit `willow.budget.reason` plus error status when a run exceeds a budget. Configure `OTLP_TRACING_ENDPOINT` for the OTLP gRPC collector (default `http://localhost:4317`); prompts, responses, credentials, and tool arguments are never span attributes.
-
----
-
-## 11. Incremental Agent Implementation Order
-
-AI coding agents implementing Willow from scratch must execute the following **8 self-contained milestones in strict order**, verifying all unit and integration tests pass before moving to the next milestone:
-
-| Milestone                                   | Scope                                                                                                                                                                                                                                                                                              | Key Files to Create                                                                                                                                                                                                                                                                    | Verification Criteria                                                                                                                                                               |
-| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **M1: Skeleton & Embedded SQLite**          | Spring Boot 4.2 + Java 25 setup, embedded SQLite (`willow.db`) + Flyway migration (`V1__init_willow_sqlite.sql`), domain models, outbound port interfaces, ArchUnit boundary test.                                                                                                                 | `pom.xml`, `V1__init_willow_sqlite.sql`, `domain/model/*`, `domain/port/out/*`, `ArchitectureTest.java`                                                                                                                                                                                | `./mvnw test` passes with SQLite temp DB and ArchUnit rules green (zero external DB container needed).                                                                              |
-| **M2: Adapters (GitLab, Jira, LLM)**        | `GitLabAdapter` (REST client), `JiraAdapter`, `OpenAiCompatibleModelAdapter`, `OllamaModelAdapter`, `ModelRouter` (computing EUR cost directly from route config).                                                                                                                                 | `adapter/out/scm/GitLabAdapter.java`, `adapter/out/tracker/JiraAdapter.java`, `adapter/out/model/*`                                                                                                                                                                                    | WireMock integration tests verify all `ScmPort`, `TrackerPort`, and `ModelPort` HTTP contracts and EUR cost calculation.                                                            |
-| **M3: Guardrails, Rules & Prompt Pipeline** | `.autumn/rules.yaml` + `AGENTS.md` loader (with TTL cache), `GuardrailsService` (secret/PII redaction), `PromptPipeline` (XML sandboxing).                                                                                                                                                         | `domain/service/RulesLoaderService.java`, `GuardrailsService.java`, `PromptPipeline.java`                                                                                                                                                                                              | Unit tests prove secrets/PII are stripped and prompt injection delimiters are enforced.                                                                                             |
-| **M4: Webhook Intake & Atomic Dispatcher**  | Thin `WebhookController` (signature check and payload mapping), `GitLabWebhookService` (bot filtering, routing, two-layer SQLite deduplication, handler dispatch), and `AtomicTaskDispatcher` (per-target `ReentrantLock` + Virtual Threads + `ScopedValue` EUR budget guard + `kpi_logs` writer). | `adapter/in/web/WebhookController.java`, `application/port/in/WebhookIngestionUseCase.java`, `application/service/GitLabWebhookService.java`, `application/port/out/WebhookTaskDispatchPort.java`, `adapter/in/worker/AtomicTaskDispatcher.java`, `domain/model/RunBudgetContext.java` | Integration tests verify duplicate deliveries and semantic work blocking, issue-ready label transitions, note creation/mention matching, sequential locking, and EUR budget cutoff. |
-| **M5: UC1 (Issue Triage)**                  | `TriageService` (keyword rules first, conditional LLM classification, acceptance criteria drafting).                                                                                                                                                                                               | `application/usecase/TriageService.java`                                                                                                                                                                                                                                               | End-to-end test: deterministic rule skips LLM; ambiguous issue invokes cheap model and comments AC.                                                                                 |
-| **M6: UC3 (MR Review & Summary)**           | `ReviewService` (risk score, Jira sync, configured-identity MR summary marker, forbidden imports check, inline review comments).                                                                                                                                                                   | `application/usecase/ReviewService.java`, `domain/service/RiskScorer.java`, `ConventionChecker.java`                                                                                                                                                                                   | End-to-end test verifies draft skip, risk labeling, forbidden import detection, and inline comments.                                                                                |
-| **M7: UC2, UC4 & UC5 (Fixer & Pipeline)**   | `FixerService` (issue fix -> branch + MR; configured bot mention thread fix -> commit), `DeterministicLogParser`, `PipelineFixService`.                                                                                                                                                            | `application/usecase/FixerService.java`, `PipelineFixService.java`, `domain/service/DeterministicLogParser.java`                                                                                                                                                                       | End-to-end tests verify branch/MR creation via GitLab API and log trimming before LLM summary.                                                                                      |
-| **M8: UC6 (Security) & Dashboard**          | `SecurityCheckService` (Gitleaks/Semgrep/Trivy CLI runners + temp dir cleanup), `DashboardController` + Thymeleaf/HTMX views, single-container `Dockerfile`.                                                                                                                                       | `application/usecase/SecurityCheckService.java`, `adapter/out/scanner/*`, `adapter/in/web/DashboardController.java`, `Dockerfile`                                                                                                                                                      | Tests verify secret values never reach `ModelPort`, temp dirs are deleted, and dashboard renders SQLite KPIs.                                                                       |

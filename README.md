@@ -48,6 +48,10 @@ database server or separate job runner is required. Each webhook starts an
 atomic task, while SQLite retains deduplication, bounded pipeline-fix counts,
 and metrics across restarts.
 
+For the full technical design (module boundaries, storage schema, ports, prompt
+pipeline, and use-case specifications), see the
+[technical design document](docs/willow_design.md) (`docs/willow_design.md`).
+
 ## Requirements
 
 - Java 25 for running/building locally, or Docker with Compose for the container.
@@ -339,3 +343,7 @@ Run the test suite with `.\mvnw.cmd test` on Windows or `./mvnw test` on
 Unix-like systems. The project uses Java 25, Spring Boot 4.2, SQLite/Flyway,
 Micrometer, Thymeleaf, and JUnit/ArchUnit tests. Docker builds the production
 image using the Maven wrapper's project dependencies and a Java 25 runtime.
+
+Contributors and AI coding agents implementing or changing Willow should start
+with the [technical design document](docs/willow_design.md) (`docs/willow_design.md`), which is the
+detailed specification behind this README.

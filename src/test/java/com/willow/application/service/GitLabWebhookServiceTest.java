@@ -146,6 +146,8 @@ class GitLabWebhookServiceTest {
         KpiFeedbackPort feedback = mock(KpiFeedbackPort.class);
         GitLabWebhookService service = new GitLabWebhookService(
                 deduplicationPort, dispatchPort, List.of(), new BotIdentity("Willow"), "willow-bot", feedback);
+        when(deduplicationPort.claim(any(), any(), any(), any()))
+                .thenReturn(new WebhookDeduplicationResult(true, java.util.Set.of()));
 
         service.ingest(pushEvent("developer", "willow/issue-1", "Tweak the fix"));
         service.ingest(pushEvent("willow-bot", "willow/issue-2", "Fix parser"));

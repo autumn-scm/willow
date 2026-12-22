@@ -88,6 +88,7 @@ public class FixerService {
             Every assigned file must appear either in "changes" or in "unchanged". Do not return markdown
             fences or prose outside the JSON object.
             """.strip();
+    private static final int REPOSITORY_LISTING_CAP = 3_000;
     private static final int MAX_DIGEST_CHARS = 1_500;
     private static final int MAX_BRIEF_CHARS = 8_000;
     private static final int MAX_UNCHANGED_REASON_CHARS = 300;
@@ -341,11 +342,12 @@ public class FixerService {
         Map<String, String> unchanged = new LinkedHashMap<>();
         Map<String, String> failed = new LinkedHashMap<>();
         Map<String, Set<String>> instructions = new LinkedHashMap<>();
+        Map<String, String> original = new HashMap<>(plan.knownContents());
         plan.files().forEach(file -> addInstruction(instructions, file));
         merge(first, changes, unchanged, failed);
         List<String> missing = new ArrayList<>(checkCompleteness
                 ? completeFix(projectId, ref, context, issueBrief, checkBrief, plan, priorChanges, changes, unchanged,
-                failed, instructions)
+                failed, instructions, original)
                 : List.of());
         if (changes.isEmpty()) {
             if (!failed.isEmpty()) {
@@ -362,7 +364,7 @@ public class FixerService {
             if (checkedComplete) {
                 unchanged.putIfAbsent(path, "not changed; the generated edits were rejected (" + reason + ")");
             } else {
-                missing.add("`" + path + "`: no valid change could be generated (" + reason + ")");
+                missing.add(oneLine("`" + path + "`: no valid change could be generated (" + reason + ")"));
             }
         });
         List<FileChange> fileChanges = changes.values().stream().map(stepChange -> stepChange.change()).toList();
@@ -381,9 +383,10 @@ public class FixerService {
         }
         if (!missing.isEmpty()) {
             summary.append("\n\n").append(incompleteIntro());
-            missing.forEach(item -> summary.append("\n- ").append(item));
+            missing.forEach(item -> summary.append("\n- ").append(oneLine(item)));
         }
-        return new Implemented(new FixPatch(fileChanges, plan.commitMessage(), summary.toString(), ""), missing);
+        return new Implemented(new FixPatch(fileChanges, plan.commitMessage(), summary.toString(), "", Map.copyOf(original)),
+                missing);
     }
 
     /** A generated fix, and what the last completeness check still found missing (empty when complete). */
@@ -403,8 +406,8 @@ public class FixerService {
                                      Map<String, StepChange> changes,
                                      Map<String, String> unchanged,
                                      Map<String, String> failed,
-                                     Map<String, Set<String>> instructions) {
-        Map<String, String> original = new HashMap<>(plan.knownContents());
+                                     Map<String, Set<String>> instructions,
+                                     Map<String, String> original) {
         Set<String> previousMissing = Set.of();
         for (int round = 0; ; round++) {
             Map<String, String> current = currentContents(original, changes);
@@ -416,8 +419,8 @@ public class FixerService {
                 rethrowIfRunIsOverBudget(exception);
                 LOGGER.warn("Completeness check stopped, publishing the fix as it is: projectId={}, round={}, "
                         + "reason={}", projectId, round + 1, exception.getMessage());
-                return List.of("The completeness check could not finish (" + exception.getMessage()
-                        + "); please compare the changes with the issue yourself.");
+                return List.of(oneLine("The completeness check could not finish (" + exception.getMessage()
+                        + "); please compare the changes with the issue yourself."));
             }
             // Files read to check the answer belong to what the fix started from.
             current.forEach((path, text) -> {
@@ -598,6 +601,12 @@ public class FixerService {
         }
     }
 
+    /** A list item must stay on one line, or the "Not complete yet" section can no longer be found and replaced. */
+    private static String oneLine(String text) {
+        String single = text == null ? "" : text.replaceAll("\\s+", " ").strip();
+        return single.length() > 400 ? single.substring(0, 400) + "..." : single;
+    }
+
     private static boolean enoughBudgetForCompletion() {
         RunBudgetContext budget = currentBudget();
         return budget == null
@@ -610,7 +619,7 @@ public class FixerService {
     private static void rethrowIfRunIsOverBudget(RuntimeException exception) {
         RunBudgetContext budget = currentBudget();
         if (exception instanceof BudgetExceededException && budget != null
-                && (budget.remainingTokens() == 0 || budget.remainingCostEur() <= 0
+                && (budget.runRemainingTokens() == 0 || budget.runRemainingCostEur() <= 0
                 || budget.remainingNanos() == 0)) {
             throw exception;
         }
@@ -1061,16 +1070,17 @@ public class FixerService {
                 .append(currentFile.orElseThrow());
         FixPatch patch = generatePatch(task.projectId(), context, UseCaseType.COMMENT_FIX,
                 "gitlab_review_discussion",
-                "Address the review discussion using the current file. Return JSON with changes "
-                        + "(filePath, action, content), commitMessage, and explanation. Only change the "
-                        + "file under review; do not claim tests were run.",
+                "Address the review discussion using the current file. Only change the "
+                        + "file under review; do not claim tests were run. Include a commitMessage and an "
+                        + "explanation.",
                 history.toString(), Map.of(request.filePath(), currentFile.orElseThrow()));
-        validatePatch(patch, context.rules(), List.of(), task.projectId());
+        validatePatch(patch, context.rules(), context.rules().review().excludedPaths(), task.projectId());
         if (patch.changes().stream().anyMatch(change -> !request.filePath().equals(change.filePath()))) {
             throw new ModelOutputRejectedException("Review-comment fixes may only change the reviewed file");
         }
         if (!ownBranch && existingProposal == null) {
-            scmPort.createBranch(task.projectId(), branchName, mr.sourceBranch());
+            branchName = createFreshBranch(task.projectId(), branchName, mr.sourceBranch());
+            fixBranch = branchName;
         }
         scmPort.commitChanges(task.projectId(), fixBranch, patch.commitMessage(), patch.changes());
         String explanation = patch.explanation().isBlank()
@@ -1158,7 +1168,7 @@ public class FixerService {
         validatePatch(patch, context.rules(), context.rules().review().excludedPaths(), projectId);
 
         if (!ownBranch && existingProposal == null) {
-            scmPort.createBranch(projectId, proposalBranch, mr.sourceBranch());
+            commitBranch = createFreshBranch(projectId, proposalBranch, mr.sourceBranch());
         }
         scmPort.commitChanges(projectId, commitBranch, patch.commitMessage(), patch.changes());
         String reply;
@@ -1171,7 +1181,7 @@ public class FixerService {
             reply = "Committed the requested changes to this merge request.";
         } else {
             MergeRequestDetails proposal = existingProposal != null ? existingProposal
-                    : scmPort.createMergeRequest(projectId, proposalBranch, mr.sourceBranch(),
+                    : scmPort.createMergeRequest(projectId, commitBranch, mr.sourceBranch(),
                             "Follow-up for !" + mr.iid() + ": " + mergeRequestTitle(plan),
                             evidence.withRunEvidence("Proposed changes requested in a comment on !" + mr.iid()
                                     + ".\n\n" + patch.mrSummary()),
@@ -1186,7 +1196,7 @@ public class FixerService {
                 .append(change.action()).append(')'));
         if (!implemented.missing().isEmpty()) {
             message.append("\n\n").append(STILL_MISSING_HEADING);
-            implemented.missing().forEach(item -> message.append("\n- ").append(item));
+            implemented.missing().forEach(item -> message.append("\n- ").append(oneLine(item)));
         }
         replyOnMergeRequest(projectId, mr.iid(), discussionId, guardrails.redact(message.toString(), projectId));
         LOGGER.info("MR comment fix completed: projectId={}, mr=!{}, branch={}, ownBranch={}, filesChanged={}, "
@@ -1298,7 +1308,7 @@ public class FixerService {
                     .append(" added the changes that were listed as missing here.");
         } else {
             section.append(incompleteIntro());
-            missing.forEach(item -> section.append("\n- ").append(item));
+            missing.forEach(item -> section.append("\n- ").append(oneLine(item)));
         }
         Matcher matcher = INCOMPLETE_SECTION.matcher(description);
         if (matcher.find()) {
@@ -1320,6 +1330,25 @@ public class FixerService {
             throw new IllegalArgumentException("Review-comment discussion ID must not be blank");
         }
         return UUID.nameUUIDFromBytes(discussionId.getBytes(StandardCharsets.UTF_8)).toString();
+    }
+
+    /**
+     * Creates the branch, or a timestamped variant when the preferred name is taken: the branch of an earlier
+     * proposal that was merged or closed still exists, and the stable name must not make a new request fail.
+     */
+    private String createFreshBranch(String projectId, String preferred, String sourceRef) {
+        try {
+            scmPort.createBranch(projectId, preferred, sourceRef);
+            return preferred;
+        } catch (RuntimeException exception) {
+            String message = exception.getMessage() == null ? "" : exception.getMessage().toLowerCase(Locale.ROOT);
+            if (!message.contains("already exists")) {
+                throw exception;
+            }
+            String alternative = preferred + "-" + BRANCH_TIMESTAMP.format(clock.instant());
+            scmPort.createBranch(projectId, alternative, sourceRef);
+            return alternative;
+        }
     }
 
     private static void recordProposal(String mergeRequestIid) {
@@ -1373,12 +1402,17 @@ public class FixerService {
         Map<String, String> fileContents = new LinkedHashMap<>();
         for (DiffFile diff : diffs) {
             String path = filePath(diff);
-            if (path == null || path.isBlank()) {
+            if (path == null || path.isBlank() || diff.deletedFile()) {
                 continue;
+            }
+            if (fileContents.size() >= settings.maxFilesPerFix()) {
+                files.append("\n(more changed files omitted)\n");
+                break;
             }
             scmPort.getFileContent(projectId, path, mr.sourceBranch()).ifPresent(content -> {
                 fileContents.put(path.replace('\\', '/'), content);
-                files.append("\nFile ").append(path).append(":\n").append(content).append('\n');
+                files.append("\nFile ").append(path).append(":\n")
+                        .append(FixPrompts.clip(content, settings.maxPromptFileChars())).append('\n');
             });
         }
         String forgeContent = "Deterministically extracted pipeline failure:\n"
@@ -1390,10 +1424,9 @@ public class FixerService {
         FixPatch patch = generatePatch(projectId, context, UseCaseType.ISSUE_FIX,
                 "gitlab_pipeline_failure",
                 "Fix the supplied compilation or test failure. "
-                        + "Return JSON with changes (filePath, action, content), commitMessage, and explanation. "
-                        + "Do not claim tests were run.",
+                        + "Include a commitMessage and an explanation. Do not claim tests were run.",
                 forgeContent, fileContents);
-        validatePatch(patch, context.rules(), List.of(), projectId);
+        validatePatch(patch, context.rules(), context.rules().review().excludedPaths(), projectId);
         if (!existingPipelineFixBranch) {
             scmPort.createBranch(projectId, changesBranch, mr.sourceBranch());
         }
@@ -1478,7 +1511,7 @@ public class FixerService {
             description = commitMessage.trim();
         }
         return new FixPatch(List.copyOf(changes), commitMessage.trim(), description,
-                explanation == null ? "" : explanation.trim());
+                explanation == null ? "" : explanation.trim(), Map.copyOf(baseContents));
     }
 
     /**
@@ -1565,6 +1598,14 @@ private List<StepChange> parseChangeNodes(JsonNode changesNode, Map<String, Stri
                 String replace = textValue(edit, "replace");
                 edits.add(new EditBlock(search, replace == null ? "" : replace));
             }
+            for (EditBlock edit : edits) {
+                if (edit.replace() != null && edit.replace().contains("[REDACTED_")
+                        && !current.contains("[REDACTED_")) {
+                    throw new ModelOutputRejectedException(path + ": an edit contains a \"[REDACTED_...]\" "
+                            + "placeholder. Those only stand in for hidden values in what you were shown; never "
+                            + "write them into the file, and leave lines that contain one untouched.");
+                }
+            }
             String updated;
             try {
                 updated = EditBlockApplier.apply(current, edits);
@@ -1634,7 +1675,8 @@ private List<StepChange> parseChangeNodes(JsonNode changesNode, Map<String, Stri
             if (change.content() == null) {
                 continue;
             }
-            ensureNoSecrets(change.content(), projectId);
+            // Only what the change adds is checked: text that was already in the file is not the model's doing.
+            ensureNoSecrets(addedText(patch.originals().get(change.filePath()), change.content()), projectId);
         }
         List<ConventionChecker.ForbiddenImport> forbiddenImports = rules.conventions().forbiddenImports()
                 .stream()
@@ -1643,7 +1685,7 @@ private List<StepChange> parseChangeNodes(JsonNode changesNode, Map<String, Stri
                 .toList();
         List<DiffFile> generatedFiles = patch.changes().stream()
                 .filter(change -> change.action() != FileChange.Action.DELETE && change.content() != null)
-                .map(FixerService::asAddedFile)
+                .map(change -> asAddedFile(change, patch.originals().get(change.filePath())))
                 .toList();
         List<ConventionChecker.Violation> violations = conventionChecker.findViolations(
                 generatedFiles, forbiddenImports);
@@ -1658,7 +1700,7 @@ private List<StepChange> parseChangeNodes(JsonNode changesNode, Map<String, Stri
     }
 
     private void ensureNoSecrets(String generatedText, String projectId) {
-        if (!guardrails.redact(generatedText, projectId).equals(generatedText)) {
+        if (guardrails.containsSensitiveContent(generatedText)) {
             throw new ModelOutputRejectedException("Fixing model generated content that contains a secret or PII");
         }
     }
@@ -1670,15 +1712,33 @@ private List<StepChange> parseChangeNodes(JsonNode changesNode, Map<String, Stri
         while (fileMatcher.find() && paths.size() < limit) {
             paths.add(fileMatcher.group());
         }
+        // Type names are matched to a path in the repository listing; a guessed root-level path never exists.
+        Set<String> typeNames = new LinkedHashSet<>();
         Matcher typeMatcher = DECLARED_TYPE.matcher(sourceText);
-        while (typeMatcher.find() && paths.size() < limit) {
-            paths.add(typeMatcher.group(1) + ".java");
+        while (typeMatcher.find()) {
+            typeNames.add(typeMatcher.group(1));
         }
         Matcher referencedTypeMatcher = REFERENCED_TYPE.matcher(sourceText);
-        while (referencedTypeMatcher.find() && paths.size() < limit) {
-            String typeName = referencedTypeMatcher.group(1) == null
-                    ? referencedTypeMatcher.group(2) : referencedTypeMatcher.group(1);
-            paths.add(typeName + ".java");
+        while (referencedTypeMatcher.find()) {
+            typeNames.add(referencedTypeMatcher.group(1) == null
+                    ? referencedTypeMatcher.group(2) : referencedTypeMatcher.group(1));
+        }
+        if (!typeNames.isEmpty() && paths.size() < limit) {
+            Map<String, List<String>> byFileName = new HashMap<>();
+            try {
+                for (String listed : scmPort.listRepositoryFiles(projectId, ref, REPOSITORY_LISTING_CAP)) {
+                    byFileName.computeIfAbsent(listed.substring(listed.lastIndexOf('/') + 1),
+                            ignored -> new ArrayList<>()).add(listed);
+                }
+            } catch (RuntimeException exception) {
+                LOGGER.warn("Repository listing unavailable for locating types: projectId={}", projectId);
+            }
+            for (String typeName : typeNames) {
+                List<String> matches = byFileName.get(typeName + ".java");
+                if (matches != null && matches.size() == 1 && paths.size() < limit) {
+                    paths.add(matches.getFirst());
+                }
+            }
         }
         Map<String, String> files = new LinkedHashMap<>();
         for (String path : paths) {
@@ -1687,8 +1747,32 @@ private List<StepChange> parseChangeNodes(JsonNode changesNode, Map<String, Stri
         return files;
     }
 
-    private static DiffFile asAddedFile(FileChange change) {
-        List<String> lines = change.content().lines().toList();
+    /** The lines of {@code content} that are not in {@code original} (all of them for a new file). */
+    private static List<String> addedLines(String original, String content) {
+        List<String> lines = content.lines().toList();
+        if (original == null) {
+            return lines;
+        }
+        Map<String, Integer> available = new HashMap<>();
+        original.lines().forEach(line -> available.put(line, available.getOrDefault(line, 0) + 1));
+        List<String> added = new ArrayList<>();
+        for (String line : lines) {
+            Integer left = available.get(line);
+            if (left != null && left > 0) {
+                available.put(line, left - 1);
+            } else {
+                added.add(line);
+            }
+        }
+        return added;
+    }
+
+    private static String addedText(String original, String content) {
+        return String.join("\n", addedLines(original, content));
+    }
+
+    private static DiffFile asAddedFile(FileChange change, String original) {
+        List<String> lines = addedLines(original, change.content());
         String unifiedDiff = "@@ -0,0 +1," + lines.size() + " @@\n"
                 + lines.stream().map(line -> "+" + line).collect(java.util.stream.Collectors.joining("\n"));
         return new DiffFile(change.filePath(), change.filePath(), false, false, false,
@@ -1738,7 +1822,9 @@ private List<StepChange> parseChangeNodes(JsonNode changesNode, Map<String, Stri
         }
     }
 
-    private record FixPatch(List<FileChange> changes, String commitMessage, String mrSummary, String explanation) {}
+    /** @param originals the text of the files before the change, by path; only what the change added is validated */
+    private record FixPatch(List<FileChange> changes, String commitMessage, String mrSummary, String explanation,
+                            Map<String, String> originals) {}
 
     /** A generated change plus a short excerpt of its new text, shown to later steps for consistency. */
     private record StepChange(FileChange change, String digest) {}

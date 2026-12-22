@@ -216,8 +216,7 @@ public class PipelineFixService implements WebhookTaskHandler {
             if (response.content() == null || response.content().isBlank()) {
                 throw new IllegalArgumentException("Pipeline summary model returned an empty response");
             }
-            scmPort.postMergeRequestComment(task.projectId(), mrIid,
-                    "### " + botIdentity.name() + " pipeline failure summary\n\n" + response.content().trim());
+            postOrUpdateSummary(task.projectId(), mrIid, pipelineId, response.content().trim());
 
             boolean eligibleBranch = mr.sourceBranch() != null
                     && mr.sourceBranch().startsWith(botIdentity.slug() + "/");
@@ -245,6 +244,32 @@ public class PipelineFixService implements WebhookTaskHandler {
                     task.projectId(), mrIid, pipelineId, Math.toIntExact(attempts + 1), extractedLogs);
         }
         return RunStatus.COMPLETED;
+    }
+
+    /**
+     * One summary comment per merge request: a later failed pipeline replaces its text, so the thread does not
+     * collect several summaries that disagree about which failure is current.
+     */
+    private void postOrUpdateSummary(String projectId, String mrIid, String pipelineId, String summary) {
+        String marker = botIdentity.marker("pipeline-summary");
+        String body = marker + "\n### " + botIdentity.name() + " pipeline failure summary (pipeline #"
+                + pipelineId + ")\n\n" + summary;
+        String existingNoteId = null;
+        try {
+            existingNoteId = scmPort.getMergeRequestDiscussions(projectId, mrIid).stream()
+                    .filter(thread -> thread.body() != null && thread.body().contains(marker)
+                            && thread.noteId() != null && !thread.noteId().isBlank())
+                    .map(thread -> thread.noteId())
+                    .findFirst().orElse(null);
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Existing pipeline summary unavailable, posting a new one: projectId={}, mr=!{}",
+                    projectId, mrIid);
+        }
+        if (existingNoteId != null) {
+            scmPort.updateMergeRequestComment(projectId, mrIid, existingNoteId, body);
+        } else {
+            scmPort.postMergeRequestComment(projectId, mrIid, body);
+        }
     }
 
     private static FailureCategory primaryCategory(List<Result> results) {

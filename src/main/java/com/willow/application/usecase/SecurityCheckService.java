@@ -78,6 +78,12 @@ public class SecurityCheckService implements WebhookTaskHandler {
     private final BotIdentity botIdentity;
     private final Path tempWorkspaceRoot;
     private final UseCaseFailureNotifier failureNotifier;
+    private com.willow.application.port.out.KpiFeedbackPort kpiFeedbackPort;
+
+    @Autowired(required = false)
+    public void setKpiFeedbackPort(com.willow.application.port.out.KpiFeedbackPort kpiFeedbackPort) {
+        this.kpiFeedbackPort = kpiFeedbackPort;
+    }
 
     @Autowired
     public SecurityCheckService(
@@ -173,6 +179,7 @@ public class SecurityCheckService implements WebhookTaskHandler {
         SecurityScannerPort.ScanResult scanResult = scanMaterializedFiles(task.projectId(), mr, diffs);
         List<SecurityFinding> findings = groupFindingsForReport(
                 deduplicateFindings(scanResult.findings()));
+        recordSecretFindings(task, findings);
         List<ExplainedFinding> explainedFindings = explainFindings(task.projectId(), findings);
 
         String report = formatReport(task.projectId(), explainedFindings, scanResult.errors());
@@ -180,6 +187,19 @@ public class SecurityCheckService implements WebhookTaskHandler {
         LOGGER.info("Security check completed: projectId={}, mr=!{}, findings={}, scannerErrors={}",
                 task.projectId(), task.targetIid(), findings.size(), scanResult.errors().size());
         return RunStatus.COMPLETED;
+    }
+
+    /** Secrets Gitleaks found in the merge request feed the "leaked secrets" KPI. */
+    private void recordSecretFindings(WebhookTask task, List<SecurityFinding> findings) {
+        long secrets = findings.stream().filter(finding -> finding != null && finding.isSecret()).count();
+        if (kpiFeedbackPort == null || secrets == 0) {
+            return;
+        }
+        try {
+            kpiFeedbackPort.record(task.projectId(), task.targetIid(), "GITLEAKS_LEAK", secrets, "GITLEAKS");
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Could not record leaked-secret KPI: projectId={}, mr=!{}", task.projectId(), task.targetIid());
+        }
     }
 
     private SecurityScannerPort.ScanResult scanMaterializedFiles(String projectId, MergeRequestDetails mr,
@@ -286,20 +306,28 @@ public class SecurityCheckService implements WebhookTaskHandler {
         } catch (JsonProcessingException e) {
             throw new IllegalStateException("Failed to serialize security findings payload", e);
         }
-        ModelResponse response = promptPipeline.complete(new PromptInput(
-                UseCaseType.SECURITY_CHECK,
-                EXPLAIN_SYSTEM_INSTRUCTIONS,
-                "security_findings",
-                serializedPayload,
-                projectId,
-                "",
-                true,
-                Math.min(4096, 256 + payload.size() * 128),
-                0.2,
-                SECURITY_EXPLAIN_ROUTE));
-        Map<Integer, String> explanations = parseExplanations(response.content(), findings.size());
+        Map<Integer, String> explanations;
+        try {
+            ModelResponse response = promptPipeline.complete(new PromptInput(
+                    UseCaseType.SECURITY_CHECK,
+                    EXPLAIN_SYSTEM_INSTRUCTIONS,
+                    "security_findings",
+                    serializedPayload,
+                    projectId,
+                    "",
+                    true,
+                    Math.min(8192, 256 + payload.size() * 160),
+                    0.2,
+                    SECURITY_EXPLAIN_ROUTE));
+            explanations = parseExplanations(response.content(), findings.size());
+        } catch (com.willow.domain.model.ModelOutputRejectedException exception) {
+            // An unusable explanation (for example one cut off at the output limit) must not lose the findings.
+            LOGGER.warn("Security explanations rejected, using fallback explanations: {}", exception.getMessage());
+            explanations = Map.of();
+        }
+        Map<Integer, String> finalExplanations = explanations;
         long missingExplanations = modelIndexes.stream()
-                .filter(index -> !explanations.containsKey(index))
+                .filter(index -> !finalExplanations.containsKey(index))
                 .count();
         if (missingExplanations > 0) {
             LOGGER.warn("Model omitted explanations for {} of {} security findings; using finding-specific fallbacks",
@@ -308,7 +336,7 @@ public class SecurityCheckService implements WebhookTaskHandler {
         return java.util.stream.IntStream.range(0, findings.size())
                 .mapToObj(index -> new ExplainedFinding(
                         findings.get(index),
-                        explanations.getOrDefault(index, fallbackExplanation(findings.get(index)))))
+                        finalExplanations.getOrDefault(index, fallbackExplanation(findings.get(index)))))
                 .toList();
     }
 

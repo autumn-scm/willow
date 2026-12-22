@@ -48,6 +48,24 @@ public class GuardrailsService {
             throw new IllegalArgumentException("projectId must not be blank");
         }
         Map<String, Integer> counts = new LinkedHashMap<>();
+        String redacted = redactInto(rawText, counts);
+        if (!counts.isEmpty()) {
+            LOGGER.warn("Guardrails redacted sensitive content: projectId={}, matches={}", projectId, counts);
+        }
+        counts.forEach((tag, count) -> metrics.record(projectId, tag, count));
+        return redacted;
+    }
+
+    /**
+     * True when {@link #redact} would change the text. Unlike redact it records no KPI event, so it can be used to
+     * validate text that is not leaving Willow (for example generated code).
+     */
+    public boolean containsSensitiveContent(String text) {
+        Objects.requireNonNull(text, "text must not be null");
+        return !redactInto(text, new LinkedHashMap<>()).equals(text);
+    }
+
+    private static String redactInto(String rawText, Map<String, Integer> counts) {
         String redacted = replace(rawText, GITLAB_TOKEN, "[REDACTED_GITLAB_TOKEN]", "GITLAB_TOKEN", counts);
         redacted = replace(redacted, AWS_KEY, "[REDACTED_AWS_KEY]", "AWS_KEY", counts);
         redacted = replace(redacted, PRIVATE_KEY, "[REDACTED_PRIVATE_KEY]", "PRIVATE_KEY", counts);
@@ -56,10 +74,6 @@ public class GuardrailsService {
         redacted = replace(redacted, EMAIL, "[REDACTED_EMAIL]", "EMAIL", counts);
         redacted = replace(redacted, INTERNAL_IP, "[REDACTED_INTERNAL_IP]", "INTERNAL_IP", counts);
         redacted = redactHighEntropyTokens(redacted, counts);
-        if (!counts.isEmpty()) {
-            LOGGER.warn("Guardrails redacted sensitive content: projectId={}, matches={}", projectId, counts);
-        }
-        counts.forEach((tag, count) -> metrics.record(projectId, tag, count));
         return redacted;
     }
 
@@ -67,6 +81,12 @@ public class GuardrailsService {
         Matcher matcher = GENERIC_SECRET.matcher(input);
         StringBuffer output = new StringBuffer();
         while (matcher.find()) {
+            if (looksLikeCode(matcher.group(3))) {
+                // "token = request.getHeader(..." in source code is not a secret, and rewriting it would stop the
+                // model's edits from matching the real file.
+                matcher.appendReplacement(output, Matcher.quoteReplacement(matcher.group()));
+                continue;
+            }
             matcher.appendReplacement(output, Matcher.quoteReplacement(
                     matcher.group(1) + matcher.group(2) + "[REDACTED_SECRET]"));
             incrementCount(counts, "GENERIC_SECRET");
@@ -75,12 +95,29 @@ public class GuardrailsService {
         return output.toString();
     }
 
+    private static boolean looksLikeCode(String value) {
+        return value.matches(".*[()\\[\\]{}<>;].*") || value.startsWith("[REDACTED_");
+    }
+
+    /** A repository path such as {@code src/main/java/com/acme/FooService.java} is long but is not a secret. */
+    private static boolean looksLikePath(String token) {
+        if (token.indexOf('/') < 0) {
+            return false;
+        }
+        for (String segment : token.split("/")) {
+            if (!segment.matches("[A-Za-z_.-][A-Za-z0-9_.-]*")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static String redactHighEntropyTokens(String input, Map<String, Integer> counts) {
         Matcher matcher = LONG_TOKEN.matcher(input);
         StringBuffer output = new StringBuffer();
         while (matcher.find()) {
             String token = matcher.group();
-            if (shannonEntropy(token) > 4.5) {
+            if (!looksLikePath(token) && shannonEntropy(token) > 4.5) {
                 matcher.appendReplacement(output, "[REDACTED_HIGH_ENTROPY]");
                 incrementCount(counts, "HIGH_ENTROPY_TOKEN");
             } else {
